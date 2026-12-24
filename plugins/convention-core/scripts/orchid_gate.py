@@ -97,8 +97,20 @@ def instructions(session, digest, files) -> str:
     return (f"The convention scan has not sealed this change set (hash {digest}, {len(files)} file(s)):\n{shown}\n\n"
             "Spawn the convention-core scanner agent (or follow the convention-detect skill yourself) with "
             f"these commands, run from the repository:\n  {cmd} begin\n  {cmd} rules\n  {cmd} sweep\n"
+            f"  {cmd} before <file>\n"
             f"  {cmd} seal --findings <findings.json>\n"
             "The scanner reports and never edits code. Then stop again.")
+
+
+def same_work(repo, source) -> bool:
+    """Whether this SessionStart goes on with work that already has a baseline.
+
+    A compaction happens in the middle of a turn. A new baseline there would
+    take everything written so far for code that was there before.
+    """
+    if repo.baseline is None:
+        return False
+    return source == "compact" or (source == "resume" and repo.baseline.get("head") == scan.head(repo.root))
 
 
 def gate(payload) -> dict:
@@ -184,7 +196,8 @@ def main(argv) -> int:
             session = str(payload.get("session_id") or "no-session")
             try:
                 repo = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
-                repo.record_baseline()
+                if not same_work(repo, payload.get("source")):
+                    repo.record_baseline()
             except scan.ScanError:
                 pass
             return 0

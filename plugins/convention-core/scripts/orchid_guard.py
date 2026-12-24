@@ -37,13 +37,13 @@ STRIKES = "guard-strikes.json"
 
 
 def grep_lines(pattern: str, text: str, icase: bool):
-    args = ["grep", "-n", "-E"] + (["-i"] if icase else []) + ["--", pattern]
+    args = ["grep", "-a", "-n", "-E"] + (["-i"] if icase else []) + ["--", pattern]
     proc = subprocess.run(args, input=text, capture_output=True, text=True, timeout=5)
     if proc.returncode == 1:
         return set()
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or "").strip() or f"grep exit {proc.returncode}")
-    return {int(x.split(":", 1)[0]) for x in proc.stdout.splitlines() if x}
+    return {int(x.split(":", 1)[0]) for x in proc.stdout.split("\n") if x}
 
 
 def evaluate(pack, rel: str, text: str, overrides: dict):

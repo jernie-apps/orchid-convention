@@ -75,18 +75,35 @@ def head(root: str) -> str:
 
 
 def blob(root: str, rel: str, keep: bool = False) -> str:
-    """The file's git object id. keep stores the object, so the content can be read back later."""
-    return git(root, "hash-object", *(["-w"] if keep else []), "--", rel).strip()
+    """The git object id of the file as it is on disk. keep stores the object, so it can be read back later.
+
+    A linked file or folder can lie outside the repository. What is there is
+    not ours to store, and its id is marked so that it is never read back.
+    """
+    full = os.path.join(root, rel)
+    if os.path.realpath(full) != full:
+        return "link:" + git(root, "hash-object", "--no-filters", "--", rel).strip()
+    return git(root, "hash-object", "--no-filters", *(["-w"] if keep else []), "--", rel).strip()
 
 
-def dirty_paths(root: str, base: str):
-    names = set()
+def names(root: str, *args) -> list:
+    return [x for x in git(root, *args, "-z").split("\0") if x]
+
+
+def dirty_paths(root: str, base: str) -> dict:
+    """Files that differ from the base, sorted: path to whether the file is there now.
+
+    Git says what was deleted. The disk can't: a file system that ignores
+    capitals still finds a.swift after its rename to A.swift, and a deleted
+    folder can be back as a submodule, whose files are not part of this repository.
+    """
     if base:
-        names.update(x for x in git(root, "diff", "--no-renames", "--name-only", "-z", base).split("\0") if x)
+        diff = names(root, "diff", "--no-renames", "--name-status", base)
+        out = {rel: status != "D" for status, rel in zip(diff[::2], diff[1::2])}
     else:
-        names.update(x for x in git(root, "ls-files", "-z").split("\0") if x)
-    names.update(x for x in git(root, "ls-files", "-z", "--others", "--exclude-standard").split("\0") if x)
-    return sorted(names)
+        out = dict.fromkeys(names(root, "ls-files"), True)
+    out.update(dict.fromkeys(names(root, "ls-files", "--others", "--exclude-standard"), True))
+    return {rel: out[rel] and os.path.isfile(os.path.join(root, rel)) for rel in sorted(out)}
 
 
 class Repo:
@@ -99,6 +116,7 @@ class Repo:
         self.session = session or self._latest_session()
         self.baseline = self._read_baseline()
         self._before = {}
+        self._now = None
 
     def _latest_session(self) -> str:
         if not self.state.available:
@@ -117,13 +135,8 @@ class Repo:
     def record_baseline(self) -> dict:
         base = head(self.root)
         dirty = {}
-        for rel in dirty_paths(self.root, base):
-            if os.path.isfile(os.path.join(self.root, rel)):
-                # A linked file or folder can lie outside the repository; what is there is not ours to store.
-                full = os.path.join(self.root, rel)
-                dirty[rel] = blob(self.root, rel, keep=bool(self.covered(rel)) and os.path.realpath(full) == full)
-            else:
-                dirty[rel] = ""
+        for rel, there in dirty_paths(self.root, base).items():
+            dirty[rel] = blob(self.root, rel, keep=bool(self.covered(rel))) if there else ""
         data = {"head": base, "dirty": dirty, "time": int(time.time())}
         if self.state.available:
             d = self.state.dir / "baselines"
@@ -145,15 +158,7 @@ class Repo:
                             "the change set is measured against HEAD, so changes already committed this "
                             "session are not included")
         dirty = self.dirty()
-        entries = []
-        for rel in dirty_paths(self.root, self.base()):
-            full = os.path.join(self.root, rel)
-            if not os.path.isfile(full) or not self.covered(rel):
-                continue
-            b = blob(self.root, rel)
-            if dirty.get(rel) == b:
-                continue
-            entries.append((rel, b))
+        entries = [(rel, b) for rel, (b, differs) in self.now().items() if b and differs and dirty.get(rel) != b]
         return entries, warnings
 
     def digest(self, entries) -> str:
@@ -166,8 +171,7 @@ class Repo:
             if overrides or legacy:
                 h.update(json.dumps([stack, sorted(overrides), bool(legacy)]).encode())
             if legacy:
-                gone = [rel for rel in self.touched() if not os.path.isfile(os.path.join(self.root, rel))]
-                h.update(json.dumps([self.base(), self.dirty(), gone], sort_keys=True).encode())
+                h.update(json.dumps([self.base(), self.dirty(), self.now()], sort_keys=True).encode())
         return h.hexdigest()[:16]
 
     def rules(self, pack):
@@ -190,10 +194,21 @@ class Repo:
         """Files that already differed from the base at session start: path to object id, '' when deleted."""
         return {} if self.baseline is None else self.baseline.get("dirty", {})
 
-    def touched(self) -> list:
-        """Files that differ from the base, and files that were there at session start only and are gone."""
-        gone = {rel for rel, b in self.dirty().items() if b and not os.path.isfile(os.path.join(self.root, rel))}
-        return sorted(gone.union(dirty_paths(self.root, self.base())))
+    def now(self) -> dict:
+        """Covered files that differ from the base, or did at session start, as they are now.
+
+        Path to (object id, differs from the base). The id is '' when the file is gone.
+        """
+        if self._now is None:
+            there = dirty_paths(self.root, self.base())
+            restored = {rel for rel in self.dirty() if rel not in there}
+            tracked = set(names(self.root, "ls-files")) if restored else set()
+            self._now = {}
+            for rel in sorted(restored.union(there)):
+                if self.covered(rel):
+                    here = there.get(rel, rel in tracked and os.path.isfile(os.path.join(self.root, rel)))
+                    self._now[rel] = (blob(self.root, rel) if here else "", rel in there)
+        return self._now
 
     def legacy(self, rel: str, rule: dict) -> bool:
         """Whether old violations of this rule in this file are standing, not blocking."""
@@ -203,8 +218,12 @@ class Repo:
     def base_text(self, rel: str) -> str:
         """The file at the session baseline, or '' when it was not there."""
         if rel not in self._before:
-            base = self.base()
-            spec = self.dirty().get(rel, f"{base}:{rel}" if base else "")
+            if rel in self.dirty():
+                spec = self.dirty()[rel]
+            else:  # Mode 100 is a regular file. A link's object holds the name it points to, which is not code.
+                entry = git(self.root, "ls-tree", self.base(), "--", rel) if self.base() else ""
+                found = re.match(r"100\d+ blob (\w+)\t", entry)
+                spec = found.group(1) if found else ""
             self._before[rel] = _text(subprocess.run(["git", "-C", self.root, "cat-file", "blob", spec],
                                                      capture_output=True, timeout=30).stdout) if spec else ""
         return self._before[rel]
@@ -234,15 +253,19 @@ class Repo:
     def old_hits(self, rules) -> Counter:
         """How often each line of code broke each rule at the baseline, in the files changed since."""
         out = Counter()
-        for rel in self.touched():
-            if os.path.isfile(os.path.join(self.root, rel)) and self.dirty().get(rel) == blob(self.root, rel):
+
+        def hits(rel, lines):
+            shown = "\n".join(lines).encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+            for rule in self.applicable(rel) if shown else []:
+                if rule["id"] in rules:
+                    yield from ((rule["id"], lines[n - 1].strip()) for n in vr.regex_hits(rule["detect"], shown))
+
+        for rel, (b, differs) in self.now().items():
+            if b == self.dirty().get(rel):
                 continue  # still has its old violations, so they can't have moved elsewhere
-            here = [r for r in self.applicable(rel) if r["id"] in rules]
-            text = self.base_text(rel) if here else ""
-            lines = text.split("\n")
-            shown = text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-            for rule in here if text else []:
-                out.update((rule["id"], lines[n - 1].strip()) for n in vr.regex_hits(rule["detect"], shown))
+            out.update(hits(rel, self.base_text(rel).split("\n")))
+            if b and not differs:  # back to what is committed: what it still has did not move either
+                out.subtract(hits(rel, self.lines(rel)))
         return out
 
     def mark_legacy(self, findings):
@@ -286,8 +309,7 @@ class Repo:
 
     def sweep(self, entries, everything: bool = False):
         changed = {rel for rel, _ in entries}
-        tracked = [x for x in git(self.root, "ls-files", "-z").split("\0") if x]
-        pool = sorted(set(tracked) | changed)
+        pool = sorted(changed.union(names(self.root, "ls-files")))
         findings = []
         for rel in pool:
             if not self.covered(rel) or not os.path.isfile(os.path.join(self.root, rel)):
@@ -344,7 +366,8 @@ def validate_findings(repo, digest, data, entries) -> list:
         raise ScanError(f"the findings are for hash {data.get('hash')}, and this change set is {digest}. "
                         "Put the hash that begin printed in the file; if the code changed since, scan again")
     changed = {rel for rel, _ in entries}
-    known = changed | {x for x in git(repo.root, "ls-files", "-z").split("\0") if x} | set(repo.touched())
+    known = {rel for rel in changed.union(names(repo.root, "ls-files"), repo.now())
+             if os.path.isfile(os.path.join(repo.root, rel))}
     out = []
     for i, f in enumerate(data["findings"]):
         where = f"findings[{i}]"
@@ -364,7 +387,7 @@ def validate_findings(repo, digest, data, entries) -> list:
                             "when it was already broken before this change")
         if f["bucket"] == "standing" and f["file"] not in known:
             raise ScanError(f"{where}: {f['file']} is not a file in this repository; use the plain path from its root")
-        if f["file"] in known and "line" in f and os.path.isfile(os.path.join(repo.root, f["file"])):
+        if f["file"] in known and "line" in f:
             last = len(repo.lines(f["file"]))
             if type(f["line"]) is not int or not 1 <= f["line"] <= last:
                 raise ScanError(f"{where}: line must be a number from 1 to {last}, the length of {f['file']}")
@@ -434,6 +457,8 @@ def main(argv) -> int:
         elif cmd == "before":
             if not args:
                 raise ScanError("before needs a FILE")
+            if args[0] != os.path.normpath(args[0]) or os.path.isabs(args[0]):
+                raise ScanError(f"{args[0]}: use the plain path from the repository root, as list prints it")
             sys.stdout.buffer.write(repo.base_text(args[0]).encode("utf-8", "surrogateescape"))
         elif cmd == "sweep":
             print(json.dumps({"hash": digest, "findings": repo.sweep(entries, "--all" in args)}, indent=2))
@@ -445,7 +470,12 @@ def main(argv) -> int:
                 raise ScanError("seal needs --findings FILE")
             if not repo.state.available:
                 raise ScanError("no state directory; cannot seal")
-            scanner = validate_findings(repo, digest, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
+            try:
+                scanner = validate_findings(repo, digest, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
+            except (ScanError, OSError, ValueError):
+                # This scan is not going on any more, so the gate must ask again.
+                repo.state.update("scanning.json", lambda d: d.clear() if d.get("hash") == digest else None)
+                raise
             mark_scanner_legacy(repo, scanner)
             findings = scanner + repo.sweep(entries)
             verdict = verdict_of(findings)

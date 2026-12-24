@@ -83,7 +83,7 @@ For each written file, each covering pack's `lint` command runs on the whole fil
 
 ### Gate (`SessionStart`, `Stop`, `SubagentStop`)
 
-At session start, `hook.sh baseline` records `HEAD` and the files already dirty. At every stop, `hook.sh gate` computes the change set with `scripts/orchid_scan.py`: every file that differs from the baseline commit (committed, staged, unstaged or untracked), minus files that were dirty at session start and unchanged since, narrowed to paths an installed pack covers. Its content hash is what a scan seals.
+At session start, `hook.sh baseline` records `HEAD` and the files already dirty. A compaction keeps the session's baseline, and so does a resumed session while `HEAD` is still the same. At every stop, `hook.sh gate` computes the change set with `scripts/orchid_scan.py`: every file that differs from the baseline commit (committed, staged, unstaged or untracked), minus files that were dirty at session start and unchanged since, narrowed to paths an installed pack covers. Its content hash is what a scan seals.
 
 | State of the change set | Gate |
 | --- | --- |
@@ -100,13 +100,13 @@ Subagents are gated only when their type matches the `gated_agents` plugin optio
 
 ### Scanner
 
-The [`scanner`](agents/scanner.md) agent and the [`convention-detect`](skills/convention-detect/SKILL.md) skill share one procedure: `begin`, `rules` (the model and lint rules to judge, per changed file), `sweep` (every regex rule over the change set, plus full-repo regex rules over every tracked file), read and judge, write a findings file outside the work tree, then `seal --findings <file>`. The scanner never edits code and never chooses the verdict: `seal` validates the findings, merges the sweep, and derives `violations`, `standing` or `clean`. A sweep hit in a changed file makes the verdict `violations` whatever the scanner claimed.
+The [`scanner`](agents/scanner.md) agent and the [`convention-detect`](skills/convention-detect/SKILL.md) skill share one procedure: `begin`, `rules` (the model and lint rules to judge, per changed file), `sweep` (every regex rule over the change set, plus full-repo regex rules over every tracked file), read and judge, write a findings file outside the work tree, then `seal --findings <file>`. The scanner never edits code and never chooses the verdict: `seal` validates the findings, merges the sweep, and derives `violations`, `standing` or `clean`. A sweep hit in a changed file makes the verdict `violations` whatever the scanner claimed, except for an old violation in a repo with a `## legacy` block.
 
 Buckets: `violation`, `standing`, `advisory`, `unknown-pattern`, `inconsistent`. For `inconsistent` the scanner describes both sides and never picks a winner.
 
 ### State
 
-Strike counts, once-per-session notices, degraded-capability notes, session baselines, seals and recorded exits live in the repository's git dir (`.git/orchid-convention/`, or the worktree's git dir), so they never appear in `git status` and never get committed. `ORCHID_STATE_DIR` overrides the location. Outside a git repository there is no state: denials never escalate and notices repeat, and the guard says so.
+Strike counts, once-per-session notices, degraded-capability notes, session baselines, seals and recorded exits live in the repository's git dir (`.git/orchid-convention/`, or the worktree's git dir), so they never appear in `git status` and never get committed. The content of covered files that were already changed at session start is kept as unreferenced git objects, which git removes in time. `ORCHID_STATE_DIR` overrides the location. Outside a git repository there is no state: denials never escalate and notices repeat, and the guard says so.
 
 ## Fixture suites
 
