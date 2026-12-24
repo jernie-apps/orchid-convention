@@ -257,13 +257,15 @@ class Session:
             return
         shared = oc.State("", shared=True)
         folder = (shared.dir or shared.blocked) / "sessions"
-        self.path = folder / (hashlib.sha256(session.encode("utf-8", "surrogateescape")).hexdigest() + ".json")
-        if shared.available:
-            try:
+        try:
+            if shared.available:
                 oc.private_folder(folder)
                 self.writable = os.access(folder, os.W_OK | os.X_OK)
-            except OSError:
-                pass
+            elif not oc.is_own_folder(folder):
+                return
+        except OSError:
+            return
+        self.path = folder / (hashlib.sha256(session.encode("utf-8", "surrogateescape")).hexdigest() + ".json")
 
     def read(self):
         """(data, readable). A file that is missing is empty; one that can't be read is lost."""

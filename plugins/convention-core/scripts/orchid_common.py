@@ -580,16 +580,21 @@ class State:
             pass
 
 
+def is_own_folder(path: Path) -> bool:
+    """Whether this is a folder of this user, and no link to one."""
+    found = os.lstat(path)
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid()
+
+
 def private_folder(path: Path):
     """Make a folder that only its owner can use, in one that others may reach, such as /tmp.
 
     Raises OSError for a link and for somebody else's folder.
     """
     path.mkdir(mode=0o700, exist_ok=True)
-    found = os.lstat(path)
-    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid():
+    if not is_own_folder(path):
         raise PermissionError(errno.EPERM, "not a folder of this user", str(path))
-    if found.st_mode & 0o077:
+    if path.stat().st_mode & 0o077:
         os.chmod(path, 0o700)
 
 

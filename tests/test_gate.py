@@ -498,13 +498,23 @@ exec "{real}" "$@"
                 folder.chmod(0o755)
 
     def test_sessions_folder_that_is_a_link_is_not_used(self):
-        elsewhere = self.tmp / "elsewhere"
-        elsewhere.mkdir(mode=0o755)
-        folder = self.session_file().parent
-        folder.parent.mkdir(parents=True, exist_ok=True)
-        folder.symlink_to(elsewhere)
         self.hook("baseline", event="SessionStart")
-        self.assertEqual(list(elsewhere.iterdir()), [])
+        other = self.linked()
+        self.assertEqual(self.guard(other / "a.demo"), {})
+        (other / "a.demo").write_text("new\n")
+        folder, elsewhere = self.session_file().parent, self.tmp / "elsewhere"
+        folder.rename(elsewhere)
+        folder.symlink_to(elsewhere)
+        elsewhere.chmod(0o755)
+        before = sorted(p.name for p in elsewhere.iterdir())
+        self.assertEqual(self.hook("gate"), {})
+        self.assertIn("could not remember", self.guard(other / "b.demo")["systemMessage"])
+        folder.parent.chmod(0o555)
+        try:
+            self.assertEqual(self.hook("gate"), {})
+        finally:
+            folder.parent.chmod(0o755)
+        self.assertEqual(sorted(p.name for p in elsewhere.iterdir()), before)
         self.assertEqual(elsewhere.stat().st_mode & 0o777, 0o755)
 
     def test_state_folder_that_others_could_read_is_closed(self):
