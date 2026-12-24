@@ -443,6 +443,18 @@ def verdict_of(findings) -> str:
     return "clean"
 
 
+def end_scan(session: str) -> None:
+    """After a failed seal this session's scan is not going on any more, so the gate must ask again.
+
+    Looks the repository up afresh, because that may be what failed.
+    """
+    try:
+        repo = Repo(os.getcwd(), session)
+        repo.state.update("scanning.json", lambda d: d.clear() if d.get("session") == repo.session else None)
+    except (ScanError, OSError, ValueError, subprocess.SubprocessError):
+        pass  # The mark runs out by itself, after IN_PROGRESS_SECONDS.
+
+
 def main(argv) -> int:
     args = list(argv)
     session = ""
@@ -453,7 +465,6 @@ def main(argv) -> int:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 1
     cmd = args.pop(0)
-    repo = None
     try:
         repo = Repo(os.getcwd(), session)
         if cmd == "baseline":
@@ -510,9 +521,8 @@ def main(argv) -> int:
             raise ScanError(f"unknown command '{cmd}'")
     except (ScanError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"orchid_scan: {e}", file=sys.stderr)
-        if cmd == "seal" and repo:
-            # This session's scan is not going on any more, so the gate must ask again.
-            repo.state.update("scanning.json", lambda d: d.clear() if d.get("session") == repo.session else None)
+        if cmd == "seal":
+            end_scan(session)
         return 2 if isinstance(e, (ScanError, subprocess.SubprocessError)) and "git" in str(e) else 1
     return 0
 
