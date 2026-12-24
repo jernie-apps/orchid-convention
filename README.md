@@ -33,7 +33,7 @@ Inside the repository, run the `convention-setup` skill (ask for "convention set
 
 ## Use with Codex
 
-Copy [`plugins/convention-core/codex/hooks.json`](plugins/convention-core/codex/hooks.json) to the repository's `.codex/hooks.json` and replace `__ORCHID_CORE__` with the path of a `convention-core` checkout or install. The layers are the same; the Codex output conventions are assumptions, listed in [`codex/README.md`](plugins/convention-core/codex/README.md).
+Copy [`plugins/convention-core/codex/hooks.json`](plugins/convention-core/codex/hooks.json) to the repository's `.codex/hooks.json` and replace `__ORCHID_CORE__` with the path of a `convention-core` checkout or install. The layers are the same. [`codex/README.md`](plugins/convention-core/codex/README.md) says what was checked in a live Codex, and that the user has to trust the hooks once.
 
 ## Requirements
 

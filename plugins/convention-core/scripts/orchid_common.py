@@ -515,7 +515,7 @@ def respond(host: str, event: str, out: dict) -> int:
 
     Every layer builds its result in Claude Code's hook output shape. For Claude
     that object is printed as is. For Codex it is translated under the
-    assumptions in docs (codex/README.md): a blocking result is the reason on
+    contract in codex/README.md: a blocking result is the reason on
     stderr with exit status 2, and anything informational is a systemMessage
     on stdout with exit status 0. There is no prompt: 'ask' becomes a denial
     that tells the agent to hand the decision to the user.
