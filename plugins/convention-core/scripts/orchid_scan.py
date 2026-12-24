@@ -8,6 +8,8 @@ Usage (run from anywhere inside the repository):
   orchid_scan.py [--session ID] list      changed files the installed packs cover
   orchid_scan.py [--session ID] hash      16-hex content hash of that change set
   orchid_scan.py [--session ID] rules     per changed file, the rules the scanner must judge
+  orchid_scan.py [--session ID] before FILE
+                                          the file as it was at the session baseline
   orchid_scan.py [--session ID] sweep [--all]
                                           every regex rule over the change set, plus
                                           full-repo rules over every tracked file
@@ -24,6 +26,8 @@ pack covers. Without a baseline, HEAD is the base and the result says so.
 
 With a '## legacy' block in .orchid/conventions/<stack>.md, a violation that was
 already there at the session baseline is standing, also after its line moved.
+The sweep works that out itself. For a judged finding the scanner says so with
+"old": true, and seal refuses it on a line that the change added.
 Non-overridable rules ignore the setting.
 
 The scanner never chooses the verdict. seal derives it: any violation (from
@@ -33,6 +37,7 @@ validation error, 2 when the repository cannot be read.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -68,14 +73,15 @@ def head(root: str) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
-def blob(root: str, rel: str) -> str:
-    return git(root, "hash-object", "--", rel).strip()
+def blob(root: str, rel: str, keep: bool = False) -> str:
+    """The file's git object id. keep stores the object, so the content can be read back later."""
+    return git(root, "hash-object", *(["-w"] if keep else []), "--", rel).strip()
 
 
 def dirty_paths(root: str, base: str):
     names = set()
     if base:
-        names.update(x for x in git(root, "diff", "--name-only", "-z", base).split("\0") if x)
+        names.update(x for x in git(root, "diff", "--no-renames", "--name-only", "-z", base).split("\0") if x)
     else:
         names.update(x for x in git(root, "ls-files", "-z").split("\0") if x)
     names.update(x for x in git(root, "ls-files", "-z", "--others", "--exclude-standard").split("\0") if x)
@@ -91,6 +97,7 @@ class Repo:
         self.packs, self.problems = oc.discover_packs()
         self.session = session or self._latest_session()
         self.baseline = self._read_baseline()
+        self._before = {}
 
     def _latest_session(self) -> str:
         if not self.state.available:
@@ -111,7 +118,9 @@ class Repo:
         dirty = {}
         for rel in dirty_paths(self.root, base):
             if os.path.isfile(os.path.join(self.root, rel)):
-                dirty[rel] = blob(self.root, rel)
+                dirty[rel] = blob(self.root, rel, keep=bool(self.covered(rel)))
+            else:
+                dirty[rel] = ""
         data = {"head": base, "dirty": dirty, "time": int(time.time())}
         if self.state.available:
             d = self.state.dir / "baselines"
@@ -132,11 +141,9 @@ class Repo:
             warnings.append("no session baseline (the SessionStart hook did not run for this session); "
                             "the change set is measured against HEAD, so changes already committed this "
                             "session are not included")
-            base, dirty = head(self.root), {}
-        else:
-            base, dirty = self.baseline.get("head", ""), self.baseline.get("dirty", {})
+        dirty = self.dirty()
         entries = []
-        for rel in dirty_paths(self.root, base):
+        for rel in dirty_paths(self.root, self.base()):
             full = os.path.join(self.root, rel)
             if not os.path.isfile(full) or not self.covered(rel):
                 continue
@@ -146,11 +153,19 @@ class Repo:
             entries.append((rel, b))
         return entries, warnings
 
-    @staticmethod
-    def digest(entries) -> str:
+    def digest(self, entries) -> str:
+        """Hash of everything the verdict depends on: the files, and the repo's own settings when it has any."""
         h = hashlib.sha256()
         for rel, b in entries:
             h.update(f"{rel}\0{b}\n".encode())
+        for stack in sorted({p.stack for rel, _ in entries for p in self.covered(rel)}):
+            overrides, legacy = oc.repo_overrides(self.root, stack), oc.repo_legacy(self.root, stack)
+            if overrides or legacy:
+                h.update(json.dumps([stack, sorted(overrides), bool(legacy)]).encode())
+            if legacy:
+                gone = [rel for rel in dirty_paths(self.root, self.base())
+                        if not os.path.isfile(os.path.join(self.root, rel))]
+                h.update(json.dumps([self.base(), self.dirty(), gone], sort_keys=True).encode())
         return h.hexdigest()[:16]
 
     def rules(self, pack):
@@ -169,6 +184,10 @@ class Repo:
     def base(self) -> str:
         return head(self.root) if self.baseline is None else self.baseline.get("head", "")
 
+    def dirty(self) -> dict:
+        """Files that already differed from the base at session start: path to object id, '' when deleted."""
+        return {} if self.baseline is None else self.baseline.get("dirty", {})
+
     def legacy(self, rel: str, rule: dict) -> bool:
         """Whether old violations of this rule in this file are standing, not blocking."""
         return rule["overridable"] and any(oc.repo_legacy(self.root, p.stack) for p in self.covered(rel)
@@ -176,28 +195,41 @@ class Repo:
 
     def base_text(self, rel: str) -> str:
         """The file at the session baseline, or '' when it was not there."""
-        base = self.base()
-        if not base:
-            return ""
-        proc = subprocess.run(["git", "-C", self.root, "show", f"{base}:{rel}"],
-                              capture_output=True, text=True, errors="replace", timeout=30)
-        return proc.stdout if proc.returncode == 0 else ""
+        if rel not in self._before:
+            base = self.base()
+            spec = self.dirty().get(rel, f"{base}:{rel}" if base else "")
+            self._before[rel] = _text(subprocess.run(["git", "-C", self.root, "cat-file", "blob", spec],
+                                                     capture_output=True, timeout=30).stdout) if spec else ""
+        return self._before[rel]
+
+    def lines(self, rel: str) -> list:
+        """The file's lines now."""
+        text = _text(Path(self.root, rel).read_bytes())
+        return (text[:-1] if text.endswith("\n") else text).split("\n")
 
     def added_lines(self, rel: str):
-        """Line numbers this change set added to a file, or None when all of it is new."""
+        """Line numbers this change set added to a file, or None when all of it is new.
+
+        Compares the text itself. 'git diff' shows no lines for a file it takes
+        for binary, which would read as nothing added.
+        """
         if not self.base_text(rel):
             return None
-        out = set()
-        diff = git(self.root, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", self.base(), "--", rel)
-        for m in re.finditer(r"^@@ -[0-9,]+ \+([0-9]+)(?:,([0-9]+))? @@", diff, re.M):
-            start, count = int(m.group(1)), int(m.group(2) or 1)
-            out.update(range(start, start + count))
+        old, new = self.base_text(rel).split("\n"), self.lines(rel)
+        start = 0
+        while start < min(len(old), len(new)) and old[start] == new[start]:
+            start += 1
+        out = set(range(start + 1, len(new) + 1))
+        for m in difflib.SequenceMatcher(None, old[start:], new[start:], autojunk=False).get_matching_blocks():
+            out.difference_update(range(start + m.b + 1, start + m.b + m.size + 1))
         return out
 
     def old_hits(self, rules) -> Counter:
         """How often each line of code broke each rule at the baseline, in the files changed since."""
         out = Counter()
         for rel in dirty_paths(self.root, self.base()):
+            if os.path.isfile(os.path.join(self.root, rel)) and self.dirty().get(rel) == blob(self.root, rel):
+                continue  # still has its old violations, so they can't have moved elsewhere
             here = [r for r in self.applicable(rel) if r["id"] in rules]
             text = self.base_text(rel) if here else ""
             lines = text.split("\n")
@@ -218,7 +250,7 @@ class Repo:
             return
         old = self.old_hits({f["rule"] for f in open_})
         added = {rel: self.added_lines(rel) for rel in {f["file"] for f in open_}}
-        text = {rel: Path(self.root, rel).read_text(encoding="utf-8", errors="replace").split("\n") for rel in added}
+        text = {rel: self.lines(rel) for rel in added}
 
         def moved(f):
             return added[f["file"]] is None or f["line"] in added[f["file"]]
@@ -288,11 +320,15 @@ class Repo:
             return None
 
 
+def _text(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _safe(s: str) -> str:
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in s)[:120] or "no-session"
 
 
-def validate_findings(data, entries) -> list:
+def validate_findings(repo, data, entries) -> list:
     if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
         raise ScanError('findings file must be {"findings": [...]}')
     changed = {rel for rel, _ in entries}
@@ -310,6 +346,13 @@ def validate_findings(data, entries) -> list:
             raise ScanError(f"{where}: needs a repo-relative file")
         if f["bucket"] == "violation" and f["file"] not in changed:
             raise ScanError(f"{where}: {f['file']} is not in this change set; report it as standing")
+        if f["bucket"] == "standing" and f["file"] in changed:
+            raise ScanError(f"{where}: {f['file']} is in this change set; report a violation, with \"old\": true "
+                            "when it was already broken before this change")
+        if f["file"] in changed and "line" in f:
+            last = len(repo.lines(f["file"]))
+            if type(f["line"]) is not int or not 1 <= f["line"] <= last:
+                raise ScanError(f"{where}: line must be a number from 1 to {last}, the length of {f['file']}")
         if not isinstance(f.get("evidence", ""), str):
             raise ScanError(f"{where}: evidence must be a string")
         out.append(dict(f, source="scanner"))
@@ -317,9 +360,14 @@ def validate_findings(data, entries) -> list:
 
 
 def mark_scanner_legacy(repo, findings) -> None:
-    """A judged violation that points at a line this change did not add is standing, where the repo allows it."""
+    """Turn judged violations that the scanner calls old into standing ones, where the repo allows it.
+
+    An unchanged line is not enough: moving a type can make an untouched line
+    that uses it wrong. So the scanner has to say it, and a line that this
+    change added is new whatever the scanner says.
+    """
     for f in findings:
-        if f["bucket"] != "violation" or type(f.get("line")) is not int:
+        if f["bucket"] != "violation" or f.get("old") is not True or "line" not in f:
             continue
         rule = next((r for r in repo.applicable(f["file"]) if r["id"] == f["rule"]), None)
         if rule and repo.legacy(f["file"], rule):
@@ -368,6 +416,10 @@ def main(argv) -> int:
                           for r in repo.applicable(rel) if not (r["detect"]["method"] == "regex")]
                     for rel, _ in entries}
             print(json.dumps({"hash": digest, "files": plan}, indent=2))
+        elif cmd == "before":
+            if not args:
+                raise ScanError("before needs a FILE")
+            sys.stdout.write(repo.base_text(args[0]))
         elif cmd == "sweep":
             print(json.dumps({"hash": digest, "findings": repo.sweep(entries, "--all" in args)}, indent=2))
         elif cmd == "begin":
@@ -378,7 +430,7 @@ def main(argv) -> int:
                 raise ScanError("seal needs --findings FILE")
             if not repo.state.available:
                 raise ScanError("no state directory; cannot seal")
-            scanner = validate_findings(json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
+            scanner = validate_findings(repo, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
             mark_scanner_legacy(repo, scanner)
             findings = scanner + repo.sweep(entries)
             verdict = verdict_of(findings)

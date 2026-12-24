@@ -168,7 +168,7 @@ reason: The orders module moves to stores one screen at a time, until the end of
 
 Without this block, touching a file makes every old violation in it a `violation`, and the gate blocks until all of them are fixed. With it, a violation that was there at the session baseline is `standing`, also after its line moved to another place or file. New violations still block, and so does an old line that breaks a rule only because it moved. Non-overridable rules ignore the setting. The block needs a `reason`. Remove it when the old code is gone.
 
-A judged finding is `standing` only when its `line` is one the change did not add. In a new or renamed file every line counts as added.
+The sweep compares with the baseline itself. For a judged finding, the scanner compares with the file at the baseline (`orchid_scan.py before FILE`) and adds `"old": true`. `seal` ignores that on a line the change added, and in a new or renamed file every line counts as added.
 
 ## Status
 

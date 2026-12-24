@@ -48,6 +48,7 @@ A rule switched off in `.orchid/conventions/<stack>.md` with `override: global` 
 }
 ```
 
-- `bucket`, `file` (repo-relative) and `evidence` are required. `rule` is required for `violation`, `standing` and `advisory`. `line` is optional, but give it whenever you can: the line that breaks the rule, not the top of the file. In a repo with a `## legacy` block, `seal` uses it to tell an old violation from a new one. Always report `violation`; `seal` changes the bucket.
-- `violation` must name a file in the change set; anything else broken is `standing` or `advisory`.
+- `bucket`, `file` (repo-relative) and `evidence` are required. `rule` is required for `violation`, `standing` and `advisory`. `line` is optional, but give it whenever you can: the line that breaks the rule, not the top of the file. It must be a line that exists.
+- `old` is optional and only counts in a repo with a `## legacy` block in `.orchid/conventions/<stack>.md`. Set `"old": true` on a `violation` when the same rule was already broken in the same way before this change. Check it: `SCAN before <file>` prints the file as it was, and other files in the change set may be what broke an unchanged line. When unsure, leave it out. `seal` turns the finding into `standing`, unless the change added the line.
+- `violation` must name a file in the change set, and `standing` one outside it.
 - An empty list is a valid result: `{"findings": []}`.
