@@ -289,7 +289,8 @@ def _repo_blocks(root: str, stack: str):
         if m or setext:
             if current:
                 yield current, fields
-            current, fields = ((m.group(1) or "") if m else line).strip().strip("`"), {}
+            # An indented heading ends the block before it, but is no setting: it can be an example in a list item.
+            current, fields = "" if line[0] == " " else ((m.group(1) or "") if m else line).strip().strip("`"), {}
             continue
         m = re.match(r"^\s*(override|report|run|reason):\s*(.*?)\s*$", line)
         if m and current:
