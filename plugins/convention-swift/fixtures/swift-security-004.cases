@@ -18,3 +18,24 @@ final class SignUpDraftTests {
 #> path: AppUITests/Support/Accounts.swift
 #> expect: swift-security-004
     let clientSecret = "9f86d081884c7d659a2feaa0c55ad015"
+#> case good: accessibility identifiers in a UI test target
+#> path: AppUITests/Support/TestID.swift
+enum TestID {
+    static let signUpConfirmPassword = "auth.signUp.confirmPassword"
+}
+#> case bad: a GitLab token
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let accessToken = "glpat-abcdefghijklmnopqrst"
+#> case bad: a bot token with a colon
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let botToken = "1234567890:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+#> case bad: a long password with symbols
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let password = "q8!Zt#2v%Lm9^Rw4&Yp7*Kd3"
+#> case bad: a dotted passphrase is not an identifier
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    static let password = "Correct.Horse.Battery.Staple.Password"

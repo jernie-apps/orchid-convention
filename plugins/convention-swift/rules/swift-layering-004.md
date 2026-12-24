@@ -17,7 +17,7 @@ detect:
   file_glob: "**/*.swift"
   exclude_glob: "**/AppDependencies.swift"
   exclude_pattern: "^[[:space:]]*//|swiftlint:disable:this[[:space:]]+no_shared_singleton"
-  exclude_previous_pattern: "^[[:space:]]*//[[:space:]]*swiftlint:disable:next[[:space:]](.*[[:space:]])?no_shared_singleton([[:space:]]|$)"
+  exclude_previous_pattern: "^[[:space:]]*//[[:space:]]*swiftlint:disable:next([[:space:]]+[a-z_0-9]+)*[[:space:]]+no_shared_singleton([[:space:]]|$)"
   fragment_safe: true
 examples:
   good:
@@ -36,7 +36,7 @@ tags: [layering, dependencies, composition-root]
 
 This is the `no_shared_singleton` rule of the approved Swift template (ADR 0007), checked before the write. `App/AppDependencies.swift` is the composition root: the only file that creates long-lived dependencies.
 
-The match is on the text `.shared`, so Apple singletons (`UIApplication.shared`, `URLSession.shared`) are flagged too. That is intended: most of them should be injected. A justified exception puts `// swiftlint:disable:this no_shared_singleton` and its reason on the same line, which satisfies both this guard and the template's SwiftLint rule. The `disable:next` form on the line directly above works too. The guard sees only the new text of an edit, so write the comment and the line in the same edit.
+The match is on the text `.shared`, so Apple singletons (`UIApplication.shared`, `URLSession.shared`) are flagged too. That is intended: most of them should be injected. A justified exception puts `// swiftlint:disable:this no_shared_singleton` and its reason on the same line, which satisfies both this guard and the template's SwiftLint rule. The `disable:next` form on the line directly above works too, when the rule is in its list and not only in its explanation. The guard sees only the new text of an edit, so write the comment and the line in the same edit.
 
 ## Examples
 

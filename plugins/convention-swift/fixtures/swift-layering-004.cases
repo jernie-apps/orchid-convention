@@ -57,3 +57,12 @@ struct LinkOpener {
 #> expect: swift-layering-004
         // swiftlint:disable:next force_cast - checked above
         AnalyticsClient.shared.track(.linkOpened)
+#> case good: disable:next with two rules
+#> path: Sources/App/Services/LinkOpener.swift
+        // swiftlint:disable:next force_cast no_shared_singleton - system URL handler
+        UIApplication.shared.open(url)
+#> case bad: the rule is named only in the explanation
+#> path: Sources/App/Services/LinkOpener.swift
+#> expect: swift-layering-004
+        // swiftlint:disable:next force_cast - unrelated to no_shared_singleton
+        let url = URLSession.shared

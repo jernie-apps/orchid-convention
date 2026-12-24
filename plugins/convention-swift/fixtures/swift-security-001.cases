@@ -73,3 +73,31 @@ let authToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJl"
 #> path: Sources/App/Auth/Session.swift
 #> expect: swift-security-001
 let password = "password"
+#> case bad: a field name used as a password
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let password = "token"
+#> case bad: a field name under another name
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+static let password = "token"
+#> case bad: a dotted passphrase
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let password = "Correct.Horse.Battery.Staple.Password"
+#> case bad: a dotted passphrase in a constant
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+static let databasePassword = "correct.horse.battery.staple.password"
+#> case bad: an identifier-shaped value outside an identifier list
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+request.password = "auth.login.password"
+#> case bad: any capitals in the name
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let API_KEY = "abc123"
+#> case bad: mixed capitals
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let myPassWord = "abc123"
