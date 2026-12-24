@@ -278,7 +278,7 @@ def _repo_blocks(root: str, stack: str):
                 yield current, fields
             current, fields = m.group(1), {}
             continue
-        m = re.match(r"^\s*(override|report|reason):\s*(.*?)\s*$", line)
+        m = re.match(r"^\s*(override|report|run|reason):\s*(.*?)\s*$", line)
         if m and current:
             fields[m.group(1)] = m.group(2)
     if current:
@@ -301,6 +301,15 @@ def repo_legacy(root: str, stack: str) -> str:
     """
     return next((f["reason"] for heading, f in _repo_blocks(root, stack)
                  if heading == "legacy" and f.get("report") == "standing" and f.get("reason")), "")
+
+
+def repo_lint(root: str, stack: str) -> str:
+    """The reason the repo gave for linting written files with its own hook, or ''.
+
+    Set by a '## lint' block with both 'run: repo' and a non-empty 'reason:'.
+    """
+    return next((f["reason"] for heading, f in _repo_blocks(root, stack)
+                 if heading == "lint" and f.get("run") == "repo" and f.get("reason")), "")
 
 
 # ------------------------------------------------------------------ state

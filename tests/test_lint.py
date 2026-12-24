@@ -127,6 +127,25 @@ class LintTest(unittest.TestCase):
         self.assertIn("declares no linter", self.lint("src/a.demo", "x\n")["systemMessage"])
         self.assertEqual(self.lint("src/a.demo", "x\n"), {})
 
+    def repo_lints(self, text):
+        path = self.repo / ".orchid" / "conventions" / "demo.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_a_repo_that_lints_its_own_files_is_not_linted_twice(self):
+        self.install_fake()
+        self.repo_lints("## lint\nrun: repo\nreason: scripts/lint.sh knows the old violations\n")
+        out = self.lint("src/a.demo", "BAD line\n")
+        self.assertNotIn("decision", out)
+        self.assertIn("scripts/lint.sh knows the old violations", out["systemMessage"])
+        self.assertFalse(self.log.exists(), "the pack's linter must not run")
+        self.assertEqual(self.lint("src/b.demo", "BAD line\n"), {}, "said once per session")
+
+    def test_the_lint_setting_needs_a_reason(self):
+        self.install_fake()
+        self.repo_lints("## lint\nrun: repo\nreason:\n")
+        self.assertEqual(self.lint("src/a.demo", "BAD line\n")["decision"], "block")
+
     def test_uncovered_file_is_silent(self):
         self.assertEqual(self.lint("src/a.txt", "BAD\n"), {})
 

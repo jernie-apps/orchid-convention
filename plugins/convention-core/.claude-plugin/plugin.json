@@ -1,6 +1,6 @@
 {
   "name": "convention-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Stack-agnostic convention machinery: rule schema, one guard engine driven by each pack's guard.json, a lint dispatcher driven by each pack's pack.json, and the scan gate. Install with at least one stack pack such as convention-swift.",
   "author": {
     "name": "jernie-apps"

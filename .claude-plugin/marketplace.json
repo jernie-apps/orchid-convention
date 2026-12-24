@@ -5,7 +5,7 @@
     "name": "jernie-apps"
   },
   "description": "Enforces a project's coding conventions while an agent writes code: a stack-agnostic core plus one rule pack per language.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "plugins": [
     {
       "name": "convention-core",

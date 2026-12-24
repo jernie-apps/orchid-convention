@@ -1,6 +1,6 @@
 {
   "name": "convention-swift",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Swift 6 and SwiftUI convention rules, guard patterns and SwiftLint config. Data only: convention-core's engine enforces it.",
   "author": {
     "name": "jernie-apps"
