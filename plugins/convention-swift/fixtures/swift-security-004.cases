@@ -69,3 +69,11 @@ enum TestID: String {
 #> case good: a made-up token with a known prefix, built at run time
 #> path: AppTests/Session/SessionTests.swift
     let token = "ghp_\(UUID().uuidString)"
+#> case bad: a bot token split into two literals
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let botToken = "1234567890:" + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+#> case bad: an HTTP scheme in capitals
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let authToken = "BASIC ZGVtbzpub3QtYS1yZWFsLXBhc3N3b3Jk"

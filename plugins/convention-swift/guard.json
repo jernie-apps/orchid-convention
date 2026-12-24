@@ -89,7 +89,7 @@
     },
     {
       "id": "swift-security-004",
-      "pattern": "[A-Za-z0-9_]*([Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"(([Bb]earer|[Bb]asic|[Tt]oken)[[:space:]]+)?(((sk|pk|rk)_(live|test)_|sk-|AIza|AKIA|ASIA|gh[a-z]_|github_pat_|glpat-|xox[a-z]-|npm_|hf_|shp[a-z][a-z]_|whsec_|SG\\.|ya29\\.|eyJ|[0-9]{8,10}:)[^\"\\]|([^\"[:space:]\\]|\\\\[^(]){24,}\")",
+      "pattern": "[A-Za-z0-9_]*([Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"([A-Za-z]+[[:space:]]+)?(((sk|pk|rk)_(live|test)_|sk-|AIza|AKIA|ASIA|gh[a-z]_|github_pat_|glpat-|xox[a-z]-|npm_|hf_|shp[a-z][a-z]_|whsec_|SG\\.|ya29\\.|eyJ|[0-9]{8,10}:)([^\\]|\\\\[^(])|([^\"[:space:]\\]|\\\\[^(]){24,}\")",
       "file_glob": "**/*Tests/**/*.swift",
       "exclude_pattern": "^[[:space:]]*//|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let|case)[[:space:]]+[A-Za-z]+[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"([a-z][A-Za-z]*\\.){1,2}([a-z][A-Za-z]*([Pp]assword|[Tt]oken|[Ss]ecret|[Aa]piKey)|password|token|secret|apiKey)\"[^\"]*$",
       "severity": "block",
