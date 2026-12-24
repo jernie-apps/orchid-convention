@@ -17,6 +17,7 @@ detect:
   file_glob: "**/*.swift"
   exclude_glob: "**/AppDependencies.swift"
   exclude_pattern: "^[[:space:]]*//|swiftlint:disable:this[[:space:]]+no_shared_singleton"
+  exclude_previous_pattern: "^[[:space:]]*//[[:space:]]*swiftlint:disable:next([[:space:]]+[A-Za-z_0-9]+)*[[:space:]]+no_shared_singleton([[:space:]]|$)"
   fragment_safe: true
 examples:
   good:
@@ -27,7 +28,7 @@ examples:
     - "let (data, _) = try await URLSession.shared.data(from: url)"
     - "AnalyticsClient.shared.track(event)"
     - "let center = NotificationCenter.default; let app = UIApplication.shared"
-fix: Create the dependency in AppDependencies.swift and pass it in through an initializer or .environment. A justified use of an Apple singleton carries a same-line // swiftlint:disable:this no_shared_singleton comment with the reason.
+fix: Create the dependency in AppDependencies.swift and pass it in through an initializer or .environment. A justified use of an Apple singleton carries a // swiftlint:disable:this no_shared_singleton comment with the reason, or the disable:next form on the line above.
 tags: [layering, dependencies, composition-root]
 ---
 
@@ -35,7 +36,7 @@ tags: [layering, dependencies, composition-root]
 
 This is the `no_shared_singleton` rule of the approved Swift template (ADR 0007), checked before the write. `App/AppDependencies.swift` is the composition root: the only file that creates long-lived dependencies.
 
-The match is on the text `.shared`, so Apple singletons (`UIApplication.shared`, `URLSession.shared`) are flagged too. That is intended: most of them should be injected. A justified exception puts `// swiftlint:disable:this no_shared_singleton` and its reason on the same line, which satisfies both this guard and the template's SwiftLint rule. The guard reads one line at a time, so the `disable:next` form on the line above is not seen by it.
+The match is on the text `.shared`, so Apple singletons (`UIApplication.shared`, `URLSession.shared`) are flagged too. That is intended: most of them should be injected. A justified exception puts `// swiftlint:disable:this no_shared_singleton` and its reason on the same line, which satisfies both this guard and the template's SwiftLint rule. The `disable:next` form on the line directly above works too, when the rule is in its list and not only in its explanation. The guard sees only the new text of an edit, so write the comment and the line in the same edit.
 
 ## Examples
 

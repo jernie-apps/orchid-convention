@@ -114,6 +114,11 @@
           "minLength": 1,
           "description": "Portable POSIX ERE. A matching line is not reported even when it matches pattern. Keep it narrow: it hides real hits as easily as false ones."
         },
+        "exclude_previous_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Portable POSIX ERE. A line is not reported when the line directly above it matches. For markers such as swiftlint:disable:next. The guard sees only the new text of an edit, so the marker must be part of the same edit."
+        },
         "fragment_safe": {
           "type": "boolean",
           "description": "True only when the rule can be decided from the new text of an edit alone. Only fragment-safe regex rules may appear in guard.json, and every one of them must."

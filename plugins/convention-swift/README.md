@@ -11,6 +11,7 @@ Swift 6 and SwiftUI rule pack for Orchid Convention. It is data only: [`conventi
 | [`swift-security-001`](rules/swift-security-001.md) | No hardcoded secret literals | guard | **no** |
 | [`swift-security-002`](rules/swift-security-002.md) | No personal-data field interpolated into a log call | guard | **no** |
 | [`swift-security-003`](rules/swift-security-003.md) | No personal data in logs, analytics or crash reports | scanner | **no** |
+| [`swift-security-004`](rules/swift-security-004.md) | No real credential in a test target | guard | **no** |
 | [`swift-structure-001`](rules/swift-structure-001.md) | No `*ViewModel` types: use a Store, a Draft or a `<Screen>Model` | guard | yes |
 | [`swift-structure-002`](rules/swift-structure-002.md) | `@Observable` only: no `ObservableObject`, `@Published`, `@StateObject`, `@ObservedObject`, `@EnvironmentObject` | guard | yes |
 | [`swift-structure-003`](rules/swift-structure-003.md) | A file is named after what it holds; extra types only if they support the primary one | scanner | yes |

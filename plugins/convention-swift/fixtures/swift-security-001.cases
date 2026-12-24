@@ -43,3 +43,69 @@ struct LoginViewModel {
     let password = "hunter22"
     func log(_ user: User) { print("login \(user.email)") }
 }
+#> case good: accessibility identifiers and field names that end in the same word
+#> path: Sources/App/Support/Identifiers.swift
+enum Identifiers {
+    static let loginPassword = "auth.login.password"
+    static let signUpConfirmPassword: String = "auth.signUp.confirmPassword"
+    static let token = "token"
+}
+#> case good: a made-up password in a unit test
+#> path: AppTests/SignUp/SignUpDraftTests.swift
+        draft.password = "Abcde1f"
+        draft.confirmedPassword = "Other1x"
+#> case bad: a real secret next to an identifier
+#> path: Sources/App/Support/Identifiers.swift
+#> expect: swift-security-001
+enum Identifiers {
+    static let loginPassword = "auth.login.password"
+    static let clientSecret = "s3cr3t"
+}
+#> case bad: an identifier and a secret on one line
+#> path: Sources/App/Support/Identifiers.swift
+#> expect: swift-security-001
+let loginPassword = "auth.login.password"; let apiKey = "sk_live_51H8xQ"
+#> case bad: dotted values that are not identifiers
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let authToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJl"
+#> case bad: the word password as a password
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let password = "password"
+#> case bad: a field name used as a password
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let password = "token"
+#> case bad: a field name under another name
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+static let password = "token"
+#> case bad: a dotted passphrase
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let password = "Correct.Horse.Battery.Staple.Password"
+#> case bad: a dotted passphrase in a constant
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+static let databasePassword = "correct.horse.battery.staple.password"
+#> case bad: an identifier-shaped value outside an identifier list
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+request.password = "auth.login.password"
+#> case bad: any capitals in the name
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let API_KEY = "abc123"
+#> case bad: mixed capitals
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let myPassWord = "abc123"
+#> case bad: a type alias in capitals
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let apiKey: STRING = "sk_live_51H8xQ"
+#> case bad: a dotted value whose last word starts with a capital
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+static let databasePassword = "correct.horse.Password"

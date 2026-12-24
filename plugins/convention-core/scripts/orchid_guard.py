@@ -46,7 +46,7 @@ def grep_lines(pattern: str, text: str, icase: bool):
     return {int(x.split(":", 1)[0]) for x in proc.stdout.split("\n") if x}
 
 
-def evaluate(pack, rel: str, text: str, overrides: dict):
+def evaluate(pack, rel: str, text: str, overrides: dict, starts=frozenset()):
     """Return (findings, notes) for one pack over one file's new text."""
     findings, notes = [], []
     for rule in pack.guard_rules():
@@ -65,6 +65,8 @@ def evaluate(pack, rel: str, text: str, overrides: dict):
             hits = grep_lines(rule["pattern"], text, icase)
             if hits and rule.get("exclude_pattern"):
                 hits -= grep_lines(rule["exclude_pattern"], text, icase)
+            if hits and rule.get("exclude_previous_pattern"):
+                hits -= {n + 1 for n in grep_lines(rule["exclude_previous_pattern"], text, icase)} - starts
         except KeyError as e:
             notes.append(f"{rid}: guard.json entry lacks {e}; the rule was not checked")
             continue
@@ -135,7 +137,7 @@ def decide(event):
         file_blocks = []
         for pack in covering:
             try:
-                found, n = evaluate(pack, rel, w.text, oc.repo_overrides(root, pack.stack))
+                found, n = evaluate(pack, rel, w.text, oc.repo_overrides(root, pack.stack), w.starts)
             except (OSError, ValueError) as e:
                 notes.append(f"{pack.stack}: guard.json unreadable ({e}); no {pack.stack} rule was checked")
                 continue

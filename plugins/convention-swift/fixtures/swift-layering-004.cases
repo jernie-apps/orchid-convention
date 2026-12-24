@@ -32,3 +32,41 @@ struct OrderService {
 #> tool: Edit
 #> expect: swift-layering-004
         AnalyticsClient.shared.track(.cartOpened)
+#> case good: a justified exception on the line above, as SwiftLint writes it
+#> path: Sources/App/Services/LinkOpener.swift
+import UIKit
+
+struct LinkOpener {
+    func open(_ url: URL) {
+        // swiftlint:disable:next no_shared_singleton - system URL handler
+        UIApplication.shared.open(url)
+    }
+}
+#> case bad: disable:next covers one line, not the one after it
+#> path: Sources/App/Services/LinkOpener.swift
+#> expect: swift-layering-004
+struct LinkOpener {
+    func open(_ url: URL) {
+        // swiftlint:disable:next no_shared_singleton - system URL handler
+        let app = UIApplication.shared
+        AnalyticsClient.shared.track(.linkOpened)
+    }
+}
+#> case bad: disable:next for another rule
+#> path: Sources/App/Services/LinkOpener.swift
+#> expect: swift-layering-004
+        // swiftlint:disable:next force_cast - checked above
+        AnalyticsClient.shared.track(.linkOpened)
+#> case good: disable:next with two rules
+#> path: Sources/App/Services/LinkOpener.swift
+        // swiftlint:disable:next force_cast no_shared_singleton - system URL handler
+        UIApplication.shared.open(url)
+#> case bad: the rule is named only in the explanation
+#> path: Sources/App/Services/LinkOpener.swift
+#> expect: swift-layering-004
+        // swiftlint:disable:next force_cast - unrelated to no_shared_singleton
+        let url = URLSession.shared
+#> case good: disable:next with a custom rule in capitals
+#> path: Sources/App/Services/LinkOpener.swift
+        // swiftlint:disable:next MyRule no_shared_singleton - system URL handler
+        UIApplication.shared.open(url)

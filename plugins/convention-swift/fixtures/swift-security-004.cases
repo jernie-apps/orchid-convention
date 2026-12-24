@@ -1,0 +1,79 @@
+#> case good: made-up credentials
+#> path: AppTests/SignUp/SignUpDraftTests.swift
+final class SignUpDraftTests {
+    private let token = "AbCdEfGhIjKlMnOpQrSt_-"
+    private let validPassword = "Abcde1f"
+    static let loginPassword = "auth.login.password"
+    // let apiKey = "sk_test_example_only"
+}
+#> case bad: a payment key pasted into a test
+#> path: AppTests/Checkout/CheckoutTests.swift
+#> expect: swift-security-004
+    let apiKey = "sk_test_51H8xQ"
+#> case bad: a signed token in a mock inside the test target
+#> path: Tests/AppTests/Mocks/MockSession.swift
+#> expect: swift-security-004
+    static let authToken: String = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJl"
+#> case bad: a long random value in a UI test
+#> path: AppUITests/Support/Accounts.swift
+#> expect: swift-security-004
+    let clientSecret = "9f86d081884c7d659a2feaa0c55ad015"
+#> case good: accessibility identifiers in a UI test target
+#> path: AppUITests/Support/TestID.swift
+enum TestID {
+    static let signUpConfirmPassword = "auth.signUp.confirmPassword"
+}
+#> case bad: a GitLab token
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let accessToken = "glpat-abcdefghijklmnopqrst"
+#> case bad: a bot token with a colon
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let botToken = "1234567890:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+#> case bad: a long password with symbols
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let password = "q8!Zt#2v%Lm9^Rw4&Yp7*Kd3"
+#> case bad: a dotted passphrase is not an identifier
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    static let password = "Correct.Horse.Battery.Staple.Password"
+#> case bad: a long password with an escaped backslash
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let password = "q8!Zt#2v%Lm9^Rw4&Yp7*Kd3\\G5"
+#> case good: accessibility identifiers as enum raw values
+#> path: AppUITests/Support/TestID.swift
+enum TestID: String {
+    case signUpConfirmPassword = "auth.signUp.confirmPassword"
+}
+#> case good: a value built from other values
+#> path: AppTests/Session/SessionTests.swift
+    let token = "\(UUID().uuidString)-\(UUID().uuidString)"
+#> case bad: a signed token behind an HTTP scheme
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let accessToken = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJl"
+#> case bad: a long value behind an HTTP scheme
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let authToken = "Basic ZGVtbzpub3QtYS1yZWFsLXBhc3N3b3Jk"
+#> case good: a short made-up value behind an HTTP scheme
+#> path: AppTests/Session/SessionTests.swift
+    let authToken = "Bearer abc123"
+#> case bad: a long dotted value whose last word starts with a capital
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    static let password = "correct.horsebattery.Password"
+#> case good: a made-up token with a known prefix, built at run time
+#> path: AppTests/Session/SessionTests.swift
+    let token = "ghp_\(UUID().uuidString)"
+#> case bad: a bot token split into two literals
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let botToken = "1234567890:" + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+#> case bad: an HTTP scheme in capitals
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let authToken = "BASIC ZGVtbzpub3QtYS1yZWFsLXBhc3N3b3Jk"

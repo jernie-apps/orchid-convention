@@ -30,13 +30,16 @@ class Write:
 
     text is what the guard judges: the whole new content for a write, or only
     the inserted lines for an edit or patch hunk. whole is True when text is
-    the entire file.
+    the entire file. starts holds the 1-based lines of text that do not follow
+    the line before them in the file, because another edit or an unchanged line
+    lies between the two.
     """
 
-    def __init__(self, path: str, text: str, whole: bool):
+    def __init__(self, path: str, text: str, whole: bool, starts=()):
         self.path = path
         self.text = text
         self.whole = whole
+        self.starts = set(starts)
 
 
 class Event:
@@ -62,11 +65,11 @@ def _strings(value):
 
 def parse_apply_patch(patch: str):
     """Yield (path, added_text, whole) for each file an apply_patch body touches."""
-    path, added, whole = None, [], False
+    path, added, whole, starts, gap = None, [], False, set(), False
 
     def flush():
         if path is not None:
-            return Write(path, "\n".join(added) + ("\n" if added else ""), whole)
+            return Write(path, "\n".join(added) + ("\n" if added else ""), whole, starts)
         return None
 
     out = []
@@ -78,6 +81,7 @@ def parse_apply_patch(patch: str):
                 out.append(w)
             kind, target = m.group(1), m.group(2).strip()
             path, added, whole = (None if kind == "Delete" else target), [], kind == "Add"
+            starts, gap = set(), False
             continue
         m = re.match(r"^\*\*\* Move to: (.+)$", line)
         if m and path is not None:
@@ -85,6 +89,11 @@ def parse_apply_patch(patch: str):
             continue
         if path is not None and line.startswith("+") and not line.startswith("+++"):
             added.append(line[1:])
+            if gap:
+                starts.add(len(added))
+            gap = False
+        elif not line.startswith("-"):
+            gap = True
     w = flush()
     if w:
         out.append(w)
@@ -116,7 +125,12 @@ def normalize(payload: dict) -> Event:
                 writes.append(Write(fp, ti["new_string"], False))
             elif isinstance(ti.get("edits"), list):
                 parts = [e.get("new_string", "") for e in ti["edits"] if isinstance(e, dict)]
-                writes.append(Write(fp, "\n".join(p for p in parts if isinstance(p, str)), False))
+                parts = [p for p in parts if isinstance(p, str)]
+                starts, line = [], 1
+                for p in parts:
+                    starts.append(line)
+                    line += p.count("\n") + 1
+                writes.append(Write(fp, "\n".join(parts), False, starts))
             else:
                 writes.append(Write(fp, "", False))
     for w in writes:
@@ -146,7 +160,10 @@ def rel_to(path: str, root: str) -> str:
 
 
 def glob_regex(glob: str) -> re.Pattern:
-    """'**/' is zero or more directories, '**' anything, '*' and '?' stay inside one segment."""
+    """'**/' is zero or more directories, '**' anything, '*' and '?' stay inside one segment.
+
+    '{a,*b}' is any of its parts; a part may hold '*' but nothing else special.
+    """
     out, i = [], 0
     while i < len(glob):
         if glob.startswith("**/", i):
@@ -163,7 +180,7 @@ def glob_regex(glob: str) -> re.Pattern:
             i += 1
         elif glob[i] == "{" and "}" in glob[i:]:
             j = glob.index("}", i)
-            out.append("(?:" + "|".join(re.escape(x) for x in glob[i + 1:j].split(",")) + ")")
+            out.append("(?:" + "|".join(re.escape(x).replace(r"\*", "[^/]*") for x in glob[i + 1:j].split(",")) + ")")
             i = j + 1
         else:
             out.append(re.escape(glob[i]))

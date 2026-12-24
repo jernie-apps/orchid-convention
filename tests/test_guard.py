@@ -24,6 +24,7 @@ BASH = os.environ.get("ORCHID_TEST_BASH", "bash")
 
 GUARD = {"stack": "demo", "rules": [
     {"id": "demo-naming-001", "pattern": "(^|[^A-Za-z0-9_])Foo([^A-Za-z0-9_]|$)", "file_glob": "**/*.demo",
+     "exclude_previous_pattern": "allow-next: naming",
      "severity": "block", "overridable": True, "message": "Do not name things Foo."},
     {"id": "demo-security-001", "pattern": "secret[[:space:]]*=[[:space:]]*\"", "flags": "i",
      "file_glob": "**/*.demo", "exclude_glob": "**/Mock/**", "exclude_pattern": "^[[:space:]]*//",
@@ -82,6 +83,27 @@ class GuardTest(unittest.TestCase):
     def reason(out):
         h = out.get("hookSpecificOutput", {})
         return h.get("permissionDecisionReason") or h.get("additionalContext") or ""
+
+    def test_a_marker_on_the_line_above_excludes_one_line(self):
+        self.assertEqual(self.write("a.demo", "// allow-next: naming\nlet Foo = 1\n"), {})
+        out = self.write("a.demo", "// allow-next: naming\nlet Foo = 1\nlet Foo = 2\n")
+        self.assertIn("(line 3)", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_marker_does_not_reach_into_a_separate_edit(self):
+        out = self.write("a.demo", ["// allow-next: naming", "let Foo = 1"], tool="MultiEdit")
+        self.assertEqual(self.decision(out), "deny")
+        self.assertIn("(inserted line 2)", self.reason(out))
+
+    def test_a_marker_does_not_reach_across_a_patch_context_line(self):
+        def patch(*between):
+            body = "\n".join(["+// allow-next: naming", *between, "+let Foo = 1"])
+            text = f"*** Begin Patch\n*** Update File: a.demo\n@@\n old\n{body}\n*** End Patch"
+            return self.run_hook({"session_id": f"s-{between}", "cwd": str(self.repo), "hook_event_name": "PreToolUse",
+                                  "tool_name": "apply_patch", "tool_input": {"input": text}})
+        for between in ([" unchanged"], [""], ["@@"], ["@@ func b"]):
+            self.assertEqual(self.decision(patch(*between)), "deny", between)
+        self.assertEqual(patch(), {})
+        self.assertEqual(patch("-removed"), {})
 
     def test_clean_write_is_silent(self):
         self.assertEqual(self.write("src/a.demo", "let bar = 1\n"), {})
