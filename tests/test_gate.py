@@ -332,6 +332,34 @@ class GateTest(unittest.TestCase):
         self.assertIn("UNSCANNED", out["systemMessage"])
         self.assertTrue((self.repo / ".git" / "orchid-convention" / "exits.jsonl").is_file())
 
+    def reject(self, digest):
+        """A seal of this hash that validation refuses."""
+        bad = self.tmp / "bad.json"
+        bad.write_text(json.dumps({"hash": digest, "findings": [{"bucket": "nonsense"}]}))
+        out = self.scan("seal", "--findings", str(bad), check=False)
+        self.assertIn("bucket must be one of", out.stderr)
+
+    def test_a_rejected_seal_after_expiry_does_not_open_a_new_window(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        for expected in ("block", "block", None):
+            digest = self.scan("begin").stdout.strip()
+            key = "s1:" + digest
+            self.assertNotIn("decision", self.hook("gate"))
+            self.set_mark(key, dict(self.scanning()[key], time=int(time.time()) - 1201))
+            self.reject(digest)
+            self.assertIn(key, self.scanning())
+            self.scan("begin")
+            out = self.hook("gate")
+            self.assertEqual(out.get("decision"), expected)
+        self.assertIn("UNSCANNED", out["systemMessage"])
+
+    def test_a_rejected_seal_ends_a_scan_in_progress(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        self.reject(self.scan("begin").stdout.strip())
+        self.assertEqual(self.scanning(), {})
+
     def test_scans_survive_other_sessions_starting_and_sealing(self):
         self.hook("baseline", event="SessionStart")
         self.put("src/one.demo", "one\n")

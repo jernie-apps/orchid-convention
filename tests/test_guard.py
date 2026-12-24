@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -385,14 +386,39 @@ class LegacyTest(GuardHarness):
         self.assertEqual(self.decision(self.write("src/a.demo", "Foo() // \ufffd\n")), "deny")
         self.assertEqual(self.patch("+// new comment\n"), {})
 
+    def test_crlf_patch_cannot_bypass_the_guard(self):
+        patch = "*** Begin Patch\r\n*** Add File: a.demo\r\n+Foo()\r\n*** End Patch\r\n"
+        out = self.run_hook({"cwd": str(self.repo), "session_id": "s1", "tool_name": "apply_patch",
+                             "tool_input": {"input": patch}})
+        self.assertEqual(self.decision(out), "deny")
+
+    def test_many_small_hunks_fit_the_hook_timeout(self):
+        # About 540 KB: 60,000 one-line replacements, the last of which adds a violation.
+        self.put("src/a.demo", "a\n" * 60000)
+        body = "*** Update File: src/a.demo\n" + "@@\n-a\n+b\n" * 59999 + "@@\n-a\n+let x = Foo()\n"
+        started = time.monotonic()
+        self.assertEqual(self.decision(self.send_patch(body, timeout=20)), "deny")
+        self.assertLess(time.monotonic() - started, 5)
+
     def test_patch_line_endings_match_codex(self):
         sys.path.insert(0, str(SCRIPTS))
         import orchid_common as oc
         sys.path.pop(0)
-        for before, after in ((b"a", "b\n"), (b"a\r\n", "b\r\n"), (b"a\r\nc", "b\r\nc\r\n")):
-            with self.subTest(before=before):
+        # Each result is what `codex --codex-run-as-apply-patch` wrote: a line the patch keeps keeps its
+        # own line end, and every other line gets the end of the file's first line.
+        swap = "@@\n-a\n+b\n"
+        for before, body, after in (
+                (b"a", swap, "b\n"), (b"a\r\n", swap, "b\r\n"), (b"a\r\nc", swap, "b\r\nc\r\n"),
+                (b"a\r\nc\nd\n", swap, "b\r\nc\nd\n"), (b"a\nc\r\nd\r\n", swap, "b\nc\r\nd\r\n"),
+                (b"a\r\nc\nd\n", "@@\n-a\n+b\n+x\n c\n+y\n", "b\r\nx\r\nc\ny\r\nd\n"),
+                (b"a\nc\r\nd\r\n", "@@\n c\n-d\n+e\n+f\n", "a\nc\r\ne\nf\n"),
+                (b"a\r\nc\nd", "@@\n d\n+z\n", "a\r\nc\nd\r\nz\r\n"),
+                (b"a\nc\r\nd\n", "@@\n-c\n+q\n", "a\nq\nd\n"),
+                (b"a\r\nc\nd\n", "@@\n+top\n a\n", "top\r\na\r\nc\nd\n"),
+                (b"a\rb\nc\n", "@@\n c\n+y\n", "a\rb\nc\ny\r")):
+            with self.subTest(before=before, body=body):
                 (self.repo / "a.demo").write_bytes(before)
-                patch = "*** Begin Patch\n*** Update File: a.demo\n@@\n-a\n+b\n*** End Patch"
+                patch = "*** Begin Patch\n*** Update File: a.demo\n" + body + "*** End Patch"
                 w = oc.normalize({"cwd": str(self.repo), "tool_input": patch}).writes[0]
                 self.assertEqual(w.rewritten(), (before.decode(), after))
 

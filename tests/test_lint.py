@@ -159,6 +159,8 @@ class LintTest(unittest.TestCase):
         self.install_fake()
         for text in ("## lint\nrun: repo\n## Migration notes\nreason: unrelated",
                      "## lint\nrun: repo\n   #### Another section\nreason: unrelated",
+                     "## lint\nrun: repo\nMigration notes\n---\nreason: unrelated",
+                     "## lint\nrun: repo\n  Migration notes\n  ===  \nreason: unrelated",
                      "```markdown\n## lint\nrun: repo\nreason: example\n```",
                      "## lint\nrun: repo\n  ~~~~\n~~~\nreason: example\n~~~~"):
             with self.subTest(text=text):
