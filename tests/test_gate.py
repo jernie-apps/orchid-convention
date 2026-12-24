@@ -692,25 +692,42 @@ class GateTest(unittest.TestCase):
         self.put("Src/a.demo", "SECRET=1\n")
         self.assertEqual(self.buckets(), [("demo-security-001", "src/a.demo", 1, "violation")])
 
+    def slow_seal(self, call, *session, meanwhile="pass"):
+        """seal, with the first git command that has call in it running out of time."""
+        code = ("import os, subprocess, sys; sys.path.insert(0, sys.argv[1]); import orchid_scan as s\n"
+                "run, slow = subprocess.run, [sys.argv[2]]\n"
+                "def once(cmd, *a, **k):\n"
+                "    if slow and slow[0] in cmd:\n"
+                "        slow.clear()\n"
+                f"        {meanwhile}\n"
+                "        raise subprocess.TimeoutExpired(cmd, 5)\n"
+                "    return run(cmd, *a, **k)\n"
+                "subprocess.run = once; code = s.main(sys.argv[3:] + ['seal', '--findings', 'none'])\n"
+                "assert not slow; sys.exit(code)")
+        return subprocess.run([sys.executable, "-c", code, str(SCAN.parent), call, *session], cwd=self.repo,
+                              env=self.env, capture_output=True, text=True, timeout=60)
+
+    def scanning(self):
+        return json.loads((self.repo / ".git" / "orchid-convention" / "scanning.json").read_text())
+
     def test_a_seal_that_runs_out_of_time_does_not_keep_the_gate_quiet(self):
         self.hook("baseline", event="SessionStart")
         self.put("src/a.demo", "x\n")
-        late = ("import subprocess, sys; sys.path.insert(0, sys.argv[1]); import orchid_scan as s\n"
-                "run, slow = subprocess.run, [sys.argv[2]]\n"
-                "def once(cmd, *a, **k):\n"
-                "    if slow and slow[0] in cmd: raise subprocess.TimeoutExpired(slow.pop(), 5)\n"
-                "    return run(cmd, *a, **k)\n"
-                "subprocess.run = once; code = s.main(['--session', 's1', 'seal', '--findings', 'none'])\n"
-                "assert not slow; sys.exit(code)")
-        for call in ("--show-toplevel", "--absolute-git-dir", "diff"):
+        for call, code in (("--show-toplevel", 2), ("--absolute-git-dir", 1), ("diff", 2)):
             self.scan("begin")
-            out = subprocess.run([sys.executable, "-c", late, str(SCAN.parent), call], cwd=self.repo, env=self.env,
-                                 capture_output=True, text=True, timeout=60)
-            self.assertIn(out.returncode, (1, 2), call)
+            out = self.slow_seal(call, "--session", "s1")
+            self.assertEqual(out.returncode, code, out.stderr)
             self.assertNotIn("Traceback", out.stderr, call)
-            # Not the gate itself: it stops asking after two times.
-            marker = self.repo / ".git" / "orchid-convention" / "scanning.json"
-            self.assertEqual(json.loads(marker.read_text()), {}, call)
+            self.assertEqual(self.scanning(), {}, call)
+
+    def test_a_failed_seal_without_a_session_ends_the_scan_it_was_for(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        self.scan("begin")
+        baselines = self.repo / ".git" / "orchid-convention" / "baselines"
+        newer = f"open({str(baselines / 's2.json')!r}, 'w').write('{{}}'); os.utime({str(baselines / 's1.json')!r}, (1, 1))"
+        self.assertEqual(self.slow_seal("diff", meanwhile=newer).returncode, 2)
+        self.assertEqual(self.scanning(), {})
 
     def test_legacy_needs_a_reason(self):
         self.legacy("## legacy\nreport: standing\n")

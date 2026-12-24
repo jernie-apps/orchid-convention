@@ -465,6 +465,7 @@ def main(argv) -> int:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 1
     cmd = args.pop(0)
+    repo = None
     try:
         repo = Repo(os.getcwd(), session)
         if cmd == "baseline":
@@ -522,7 +523,7 @@ def main(argv) -> int:
     except (ScanError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"orchid_scan: {e}", file=sys.stderr)
         if cmd == "seal":
-            end_scan(session)
+            end_scan(repo.session if repo else session)
         return 2 if isinstance(e, (ScanError, subprocess.SubprocessError)) and "git" in str(e) else 1
     return 0
 
