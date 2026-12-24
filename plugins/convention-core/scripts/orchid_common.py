@@ -365,12 +365,21 @@ def _repo_blocks(root: str, stack: str):
     except (OSError, UnicodeDecodeError):
         return
     current, fields = None, {}
+    fence = ""
     for line in text.split("\n"):
-        m = re.match(r"^#+\s+`?([^\s`]+)`?\s*$", line)
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + "{%d,}" % len(fence) + r"\s*", line):
+                fence = ""
+            continue
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if m:
+            fence = m.group(1)
+            continue
+        m = re.match(r"^ {0,3}#+(?:\s+(.*))?$", line)
         if m:
             if current:
                 yield current, fields
-            current, fields = m.group(1), {}
+            current, fields = (m.group(1) or "").strip().strip("`"), {}
             continue
         m = re.match(r"^\s*(override|report|run|reason):\s*(.*?)\s*$", line)
         if m and current:
