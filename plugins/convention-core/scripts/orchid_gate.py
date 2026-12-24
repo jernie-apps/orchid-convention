@@ -31,6 +31,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 import time
 
@@ -73,14 +75,24 @@ def degraded_notes(repo, session):
     return out
 
 
-def strikes(repo, session, digest, why) -> int:
+def strikes(repo, session, digest, why):
+    """This block's number for the change set, or None when it can't be counted."""
     def fn(data):
         key = f"{session}:{digest}:{why}"
-        data[key] = {"n": data.get(key, {}).get("n", 0) + 1, "t": int(time.time())}
+        old = data.get(key)
+        n = old["n"] if isinstance(old, dict) and type(old.get("n")) is int else 0
+        data[key] = {"n": n + 1, "t": int(time.time())}
         oc._prune(data, 64)
         return data[key]["n"]
-    n = repo.state.update("gate-strikes.json", fn)
-    return n if n is not None else 1
+    return repo.state.update("gate-strikes.json", fn)
+
+
+def uncounted(repo, session, digest):
+    """A block that can't be counted would repeat for ever, so the turn ends with a note instead."""
+    if scan.say_once(session, f"gate-uncounted:{repo.root}", [repo.state]):
+        return [f"Orchid convention gate could not save its state in {repo.state.dir}, so it can't count its "
+                f"blocks. This change set ({digest}) ends unscanned."]
+    return []
 
 
 def record_exit(repo, session, digest, why, files):
@@ -94,8 +106,11 @@ def record_exit(repo, session, digest, why, files):
         pass
 
 
-def instructions(session, digest, files) -> str:
-    cmd = f"python3 \"{SCAN_SCRIPT}\" --session {session}"
+def instructions(root, session, digest, files) -> str:
+    # The commands must find the state the hook uses, which a wrapper can move out of a read-only .git.
+    env = os.environ.get("ORCHID_STATE_DIR")
+    prefix = f"ORCHID_STATE_DIR={shlex.quote(env)} " if env else ""
+    cmd = f"cd {shlex.quote(root)} && {prefix}python3 {shlex.quote(SCAN_SCRIPT)} --session {shlex.quote(session)}"
     shown = "\n".join("  " + f for f in files[:20]) + ("\n  ..." if len(files) > 20 else "")
     return (f"The convention scan has not sealed this change set (hash {digest}, {len(files)} file(s)):\n{shown}\n\n"
             f"First run this yourself, from the repository. It makes the gate wait for the scan:\n  {cmd} begin\n\n"
@@ -119,21 +134,60 @@ def same_work(repo, source) -> bool:
 
 
 def gate(payload) -> dict:
-    session = str(payload.get("session_id") or "no-session")
+    session = oc.session_id(payload)
     if payload.get("hook_event_name") == "SubagentStop" and not subagent_gated(payload):
         return {}
+    session_file = scan.Session(session)
+    others, readable = session_file.roots()
+    session_file.touch()
+    here, reasons, notes = None, [], []
+    if not readable and scan.say_once(session, "gate-lost"):
+        notes.append("Orchid convention gate could not read the list of checkouts this session wrote to. "
+                     "Changes outside the current one may be unscanned.")
     try:
-        repo = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
+        here = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
+        others.discard(here.root)
+        if not here.state.available and scan.say_once(session, "gate-no-state"):
+            notes.append("Orchid convention gate did not run: no writable state in the git dir, "
+                         "so scans cannot be sealed. This turn ends unscanned.")
     except scan.ScanError as e:
-        st = oc.State("")
-        if st.once(session, "gate-no-repo"):
-            return {"systemMessage": f"Orchid convention gate did not run: {e}. Nothing was scanned."}
-        return {}
-    if not repo.state.available:
-        if oc.State("").once(session, "gate-no-state"):
-            return {"systemMessage": "Orchid convention gate did not run: no writable state in the git dir, "
-                                     "so scans cannot be sealed. This turn ends unscanned."}
-        return {}
+        if not others and scan.say_once(session, "gate-no-repo"):
+            notes.append(f"Orchid convention gate did not run: {e}. Nothing was scanned.")
+    for root in ([here.root] if here and here.state.available else []) + sorted(others):
+        try:
+            if here and root == here.root:
+                repo = here
+            elif not os.path.isdir(root):
+                continue  # The checkout is gone.
+            else:
+                repo = scan.Repo(root, session)
+                if repo.root != root:
+                    continue  # It is part of another repository now, which is checked only as itself.
+                if repo.baseline is None:
+                    if scan.say_once(session, f"gate-no-baseline:{root}", [repo.state]):
+                        notes.append(f"Orchid convention gate has no readable baseline for {root}, "
+                                     "so its changes may be unscanned.")
+                    continue
+            if repo.baseline is not None:
+                scan.touch(scan.baseline_path(repo.state, session))
+            result = check_repo(repo, session)
+        except (OSError, ValueError, TypeError, AttributeError, scan.ScanError, subprocess.SubprocessError):
+            if scan.say_once(session, f"gate-unreadable:{root}"):
+                notes.append(f"Orchid convention gate could not check {root}. Its changes may be unscanned.")
+            continue
+        if result.get("decision") == "block":
+            reasons.append(f"Worktree {root}\n" + result["reason"])
+        if result.get("systemMessage"):
+            notes.append((f"{root}: " if others else "") + result["systemMessage"])
+    out = {}
+    if reasons:
+        out.update(decision="block", reason="\n\n".join(reasons))
+    if notes:
+        out["systemMessage"] = "\n".join(notes)
+    return out
+
+
+def check_repo(repo, session):
     messages = list(repo.problems) + degraded_notes(repo, session)
     try:
         entries, warnings = repo.changed()
@@ -156,7 +210,9 @@ def gate(payload) -> dict:
                                     "sealed yet. If the session ends before it is, the change is not scanned.")
             else:
                 n = strikes(repo, session, digest, "unscanned")
-                if n > ESCALATE_AFTER and repo.state.available:
+                if n is None:
+                    messages.extend(uncounted(repo, session, digest))
+                elif n > ESCALATE_AFTER:
                     if repo.state.once(session, f"unscanned:{digest}"):
                         messages.append(f"This change set ({digest}, {len(files)} file(s)) is leaving the session "
                                         "UNSCANNED after repeated gate blocks. The exit is recorded; convention "
@@ -166,13 +222,15 @@ def gate(payload) -> dict:
                     if scan.valid_mark(current, digest):
                         # Release this expired mark only after counting the block.
                         repo.state.update("scanning.json", lambda d: d.pop(key) if d.get(key) == current else None)
-                    out = {"decision": "block", "reason": instructions(session, digest, files)}
+                    out = {"decision": "block", "reason": instructions(repo.root, session, digest, files)}
         elif seal.get("verdict") == "violations":
             bad = [f for f in seal.get("findings", []) if f.get("bucket") == "violation"]
             listing = "\n".join(f"- {f.get('rule')} {f.get('file')}:{f.get('line', '?')} {f.get('evidence', '')}".rstrip()
                                 for f in bad[:30])
             n = strikes(repo, session, digest, "violations")
-            if n > ESCALATE_AFTER and repo.state.available:
+            if n is None:
+                messages.extend(uncounted(repo, session, digest))
+            elif n > ESCALATE_AFTER:
                 if repo.state.once(session, f"violations:{digest}"):
                     messages.append(f"This change set leaves the session with {len(bad)} sealed convention "
                                     "violation(s) after repeated gate blocks. The exit is recorded.")
@@ -199,11 +257,13 @@ def main(argv) -> int:
         if not isinstance(payload, dict):
             raise ValueError("payload is not an object")
         if layer == "baseline":
-            session = str(payload.get("session_id") or "no-session")
+            session = oc.session_id(payload)
             try:
                 repo = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
                 if not same_work(repo, payload.get("source")):
                     repo.record_baseline()
+                scan.remember(session, {repo.root: repo.state})
+                scan.Session(session).touch()
             except scan.ScanError:
                 pass
             return 0

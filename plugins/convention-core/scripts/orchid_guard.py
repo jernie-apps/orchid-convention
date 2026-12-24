@@ -137,11 +137,16 @@ def evaluate(pack, rel: str, write, overrides: dict, rel_before: str = "", legac
 
 def bump_strikes(state, session: str, path: str, ids):
     def fn(data):
-        sess = data.setdefault(session, {"t": 0, "files": {}})
+        # Anything malformed in the file counts as no strikes.
+        sess = data.get(session)
+        if not isinstance(sess, dict) or not isinstance(sess.get("files"), dict):
+            sess = data[session] = {"t": 0, "files": {}}
         sess["t"] = int(time.time())
-        counts = sess["files"].setdefault(path, {})
+        counts = sess["files"].get(path)
+        if not isinstance(counts, dict):
+            counts = sess["files"][path] = {}
         for rid in ids:
-            counts[rid] = counts.get(rid, 0) + 1
+            counts[rid] = (counts[rid] if type(counts.get(rid)) is int else 0) + 1
         oc._prune(data)
         return {rid: counts[rid] for rid in ids}
     return state.update(STRIKES, fn)
@@ -149,9 +154,9 @@ def bump_strikes(state, session: str, path: str, ids):
 
 def clear_strikes(state, session: str, path: str):
     def fn(data):
-        sess = data.get(session)
-        if isinstance(sess, dict):
-            sess.get("files", {}).pop(path, None)
+        files = data[session].get("files") if isinstance(data.get(session), dict) else None
+        if isinstance(files, dict):
+            files.pop(path, None)
     state.update(STRIKES, fn)
 
 
@@ -166,17 +171,19 @@ def describe(f: dict, whole: bool) -> str:
     return out
 
 
-def decide(event):
+def decide(event, host):
     packs, problems = oc.discover_packs()
     notes = list(problems)
     blocks, warns, max_strike, nonneg = [], [], 0, False
+    roots = {path: oc.repo_root(path) for path in event.paths}
+    states = {root: oc.State(root) for root in set(roots.values())}
     state = None
     any_covered = False
     for w in event.writes:
-        git_root = oc.repo_root(w.path)
+        git_root = roots[w.path]
         root = git_root or os.path.realpath(event.cwd)
         rel = oc.rel_to(w.path, root)
-        state = state or oc.State(git_root)
+        state = states[git_root]
         covering = [p for p in packs if p.covers(rel)]
         if not covering:
             continue
@@ -199,15 +206,42 @@ def decide(event):
                 nonneg = True
             counts = bump_strikes(state, event.session, rel, ids) if state.available else None
             if counts is None:
-                notes.append("strike counter unavailable (no git dir or ORCHID_STATE_DIR); "
-                             "repeated denials will not escalate to you")
+                if not git_root or say_once(event.session, f"no-strikes:{git_root}"):
+                    notes.append("strike counter unavailable (no git dir or ORCHID_STATE_DIR, or it can't be "
+                                 "written); repeated denials will not escalate to you")
             else:
                 max_strike = max([max_strike] + [counts[f["id"]] for _, _, f in file_blocks if f["overridable"]])
         elif state.available:
             clear_strikes(state, event.session, rel)
     if not packs and event.writes and (state or oc.State("")).once(event.session, "no-packs"):
         notes.append("convention-core found no stack pack; nothing is enforced. Install one such as convention-swift.")
+    # Only a write that may go ahead: allowed, or put to the human in Claude Code.
+    if not blocks or (not nonneg and max_strike > ESCALATE_AFTER and host == "claude"):
+        notes.extend(remember(event, states))
     return blocks, warns, notes, max_strike, nonneg, any_covered
+
+
+def say_once(session, key, states=()):
+    try:
+        import orchid_scan as scan
+        return scan.say_once(session, key, states)
+    except Exception:  # noqa: BLE001 - say it again rather than not at all
+        return True
+
+
+def remember(event, states):
+    """Take the baseline of each checkout before its first write, for the gate. Never raises."""
+    try:
+        import orchid_scan as scan
+        here = oc.repo_root(os.path.realpath(event.cwd))
+        if not oc.has_id(event.session):
+            return [f"this host sent no session id, so the gate checks only the folder the session stops in, "
+                    f"not {root}" for root in sorted(set(states) - {"", here})
+                    if say_once(event.session, f"no-session-id:{root}", [states[root]])]
+        return [text for key, text in scan.remember(event.session, states)
+                if say_once(event.session, key, [st for st in states.values() if st.available])]
+    except Exception as e:  # noqa: BLE001 - the write itself was checked; say what the gate may miss
+        return [f"could not record the worktree baseline ({type(e).__name__}: {e}); the gate may miss changes"]
 
 
 def render_claude(blocks, warns, notes, max_strike, nonneg):
@@ -254,7 +288,7 @@ def main(argv) -> int:
         if not isinstance(payload, dict):
             raise ValueError("payload is not an object")
         event = oc.normalize(payload)
-        result = decide(event)
+        result = decide(event, host)
     except Exception as e:  # noqa: BLE001 - a crash must be reported, never read as a pass
         return oc.respond(host, "guard", {"systemMessage": f"Orchid convention guard failed "
                                           f"({type(e).__name__}: {e}); this write was NOT checked."})

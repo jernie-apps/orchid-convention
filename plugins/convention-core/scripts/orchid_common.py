@@ -11,13 +11,17 @@ pack.json; its stack id decides which files it governs.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import functools
+import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -162,13 +166,14 @@ def _seek(lines, views, wanted, at, last=False):
 
 
 class Event:
-    def __init__(self, host, name, session, cwd, tool, writes):
+    def __init__(self, host, name, session, cwd, tool, writes, paths):
         self.host = host
         self.name = name
         self.session = session
         self.cwd = cwd
         self.tool = tool
         self.writes = writes
+        self.paths = paths  # Includes the source of a move and files a patch deletes.
 
 
 def _strings(value):
@@ -229,14 +234,26 @@ def parse_apply_patch(patch: str):
     return out
 
 
+NO_SESSION = "no-session"
+
+
+def session_id(payload):
+    return str(payload.get("session_id") or payload.get("conversation_id")
+               or payload.get("thread_id") or NO_SESSION)
+
+
+def has_id(session: str) -> bool:
+    """Whether the host named the session. One without a name is not remembered across checkouts."""
+    return bool(session) and session != NO_SESSION
+
+
 def normalize(payload: dict) -> Event:
     tool = str(payload.get("tool_name") or "")
     ti = payload.get("tool_input") or {}
     if not isinstance(ti, dict):
         ti = {"input": ti}
     cwd = str(payload.get("cwd") or os.getcwd())
-    session = str(payload.get("session_id") or payload.get("conversation_id")
-                  or payload.get("thread_id") or "no-session")
+    session = session_id(payload)
     name = str(payload.get("hook_event_name") or "")
     writes = []
     fp = ti.get("file_path") or ti.get("path")
@@ -274,7 +291,7 @@ def normalize(payload: dict) -> Event:
                             for p in (w.path, w.source))
         w.previous = previous.get(w.source)
         previous[w.source] = previous[w.path] = w
-    return Event(host, name, session, cwd, tool, [w for w in writes if not w.deleted])
+    return Event(host, name, session, cwd, tool, [w for w in writes if not w.deleted], list(previous))
 
 
 def repo_root(path: str) -> str:
@@ -471,14 +488,19 @@ class State:
 
     Lives in the repository's git dir (never committed, never in git status),
     or ORCHID_STATE_DIR when set. Outside git there is no safe place, so state
-    is unavailable and callers must say so rather than pretend.
+    is unavailable and callers must say so rather than pretend. The shared state
+    belongs to the user, for what a session does in more than one repository.
     """
 
-    def __init__(self, root: str):
+    def __init__(self, root: str, shared=False):
         self.dir = None
         env = os.environ.get("ORCHID_STATE_DIR")
         if env:
             self.dir = Path(env)
+            if root:
+                self.dir /= hashlib.sha256(os.fsencode(root)).hexdigest()
+        elif shared:
+            self.dir = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) / "orchid-convention"
         elif root:
             try:
                 out = subprocess.run(["git", "-C", root, "rev-parse", "--absolute-git-dir"],
@@ -487,11 +509,18 @@ class State:
                     self.dir = Path(out.stdout.strip()) / "orchid-convention"
             except (OSError, subprocess.SubprocessError):
                 self.dir = None
+        self.blocked = None  # The folder, when it is known but can't be written: a sandbox, or mode 0555.
         if self.dir is not None:
             try:
-                self.dir.mkdir(parents=True, exist_ok=True)
+                if env and root:
+                    self.dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    private_folder(self.dir)
+                else:
+                    self.dir.mkdir(mode=0o700 if env or shared else 0o777, parents=True, exist_ok=True)
             except OSError:
-                self.dir = None
+                self.blocked, self.dir = self.dir, None
+        if self.dir is not None and not os.access(self.dir, os.W_OK | os.X_OK):
+            self.blocked, self.dir = self.dir, None
 
     @property
     def available(self) -> bool:
@@ -517,17 +546,17 @@ class State:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 data = self.read(name)
                 result = fn(data)
-                tmp = path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
-                os.replace(tmp, path)
+                write_private(path, json.dumps(data, sort_keys=True))
                 return result
         except OSError:
             return None
 
-    def once(self, session: str, key: str) -> bool:
-        """True the first time key is seen this session, and always when state is unavailable."""
+    def once(self, session: str, key: str, unknown=True):
+        """True the first time key is seen this session, and unknown when state is unavailable."""
         def fn(data):
-            seen = data.setdefault(session, {"t": 0, "keys": []})
+            seen = data.get(session)
+            if not isinstance(seen, dict) or not isinstance(seen.get("keys"), list):
+                seen = data[session] = {"t": 0, "keys": []}
             seen["t"] = int(time.time())
             if key in seen["keys"]:
                 return False
@@ -535,7 +564,7 @@ class State:
             _prune(data)
             return True
         result = self.update("notices.json", fn)
-        return True if result is None else result
+        return unknown if result is None else result
 
     def note(self, name: str, text):
         """Write (or with None, remove) a degraded-capability note for the gate to surface."""
@@ -550,6 +579,59 @@ class State:
                 (d / name).write_text(text, encoding="utf-8")
         except OSError:
             pass
+
+
+def is_own_folder(path: Path) -> bool:
+    """Whether this is a folder of this user, and no link to one."""
+    found = os.lstat(path)
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid()
+
+
+def private_folder(path: Path):
+    """Make a folder that only its owner can use, in one that others may reach, such as /tmp.
+
+    Raises OSError for a link and for somebody else's folder.
+    """
+    path.mkdir(mode=0o700, exist_ok=True)
+    if not is_own_folder(path):
+        raise PermissionError(errno.EPERM, "not a folder of this user", str(path))
+    if path.stat().st_mode & 0o077:
+        os.chmod(path, 0o700)
+
+
+def write_private(path: Path, text: str):
+    """Replace a file in one step, readable by its owner only, also while it is being written."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Locked:
+    """An exclusive lock on one file, for as long as the with block runs."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
 
 
 def _prune(data: dict, keep: int = 32):

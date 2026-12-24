@@ -57,6 +57,7 @@ class GuardHarness(unittest.TestCase):
         self.repo = Path(os.path.realpath(self.repo))
         self.env = dict(os.environ, ORCHID_PACKS=str(self.tmp / "packs"), ORCHID_PYTHON=sys.executable)
         self.env.pop("ORCHID_STATE_DIR", None)
+        self.env["XDG_STATE_HOME"] = str(self.tmp / "user-state")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -140,6 +141,19 @@ class GuardTest(GuardHarness):
         self.assertEqual(self.decision(self.write("src/b.demo", "let Foo = 1\n")), "deny")
         self.assertEqual(self.decision(self.write("src/a.demo", "let Foo = 1\n", session="s2")), "deny")
         self.assertEqual(self.decision(self.write("src/a.demo", "let Foo = 1\n")), "ask")
+
+    def test_malformed_strikes_and_notices_count_as_empty(self):
+        state = self.repo / ".git" / "orchid-convention"
+        state.mkdir(parents=True, exist_ok=True)
+        for strikes in ({"s1": None}, {"s1": {"files": None}}, {"s1": {"files": {"src/a.demo": None}}},
+                        {"s1": {"files": {"src/a.demo": {"demo-naming-001": "two"}}}}):
+            with self.subTest(strikes=strikes):
+                (state / "guard-strikes.json").write_text(json.dumps(strikes))
+                (state / "notices.json").write_text('{"s1": null}')
+                out = self.write("src/a.demo", "let Foo = 1\n")
+                self.assertEqual(self.decision(out), "deny")
+                self.assertNotIn("failed", out.get("systemMessage", ""))
+                self.assertEqual(self.write("src/a.demo", "let bar = 1\n"), {})
 
     def test_nonoverridable_never_escalates(self):
         for _ in range(6):

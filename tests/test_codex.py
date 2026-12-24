@@ -51,6 +51,7 @@ class CodexTest(unittest.TestCase):
         self.env = dict(os.environ, ORCHID_PACKS=str(self.tmp / "packs"), ORCHID_PYTHON=sys.executable,
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
         self.env.pop("ORCHID_STATE_DIR", None)
+        self.env["XDG_STATE_HOME"] = str(self.tmp / "user-state")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -107,6 +108,37 @@ class CodexTest(unittest.TestCase):
         rc, _, err = self.run_layer("lint", payload)
         self.assertEqual(rc, 2)
         self.assertIn("BAD found", err)
+
+    def test_worktree_patch_tracks_relative_and_absolute_paths_in_separate_repos(self):
+        self.env["ORCHID_STATE_DIR"] = str(self.tmp / "state")
+        base = {"session_id": "c1", "cwd": str(self.repo)}
+        self.run_layer("baseline", dict(base, hook_event_name="SessionStart"))
+        roots = [self.tmp / name for name in ("relative", "absolute")]
+        for root in roots:
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "before.demo").write_text("dirty\n")
+        self.assertEqual(self.guard(("../relative/a.demo", "ok"), (str(roots[1] / "a.demo"), "ok")), (0, "", ""))
+        for root in roots:
+            (root / "a.demo").write_text("ok\n")
+        rc, _, reason = self.run_layer("gate", dict(base, hook_event_name="Stop"))
+        self.assertEqual(rc, 2)
+        for root in roots:
+            self.assertIn(str(root.resolve()), reason)
+        self.assertNotIn("before.demo", reason)
+
+    def test_worktree_without_state_does_not_hide_another_in_the_same_patch(self):
+        base = {"session_id": "c1", "cwd": str(self.repo)}
+        self.run_layer("baseline", dict(base, hook_event_name="SessionStart"))
+        for name in ("broken", "healthy"):
+            subprocess.run(["git", "init", "-q", str(self.tmp / name)], check=True)
+        (self.tmp / "broken" / ".git" / "orchid-convention").touch()
+        rc, note, _ = self.guard(("../broken/a.demo", "ok"), ("../healthy/b.demo", "ok"))
+        self.assertEqual(rc, 0)
+        self.assertIn("baseline", note)
+        (self.tmp / "healthy" / "b.demo").write_text("ok\n")
+        rc, _, reason = self.run_layer("gate", dict(base, hook_event_name="Stop"))
+        self.assertEqual(rc, 2)
+        self.assertIn("b.demo", reason)
 
     def test_gate_blocks_and_baseline_runs(self):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@e", "-c", "user.name=t", "commit",

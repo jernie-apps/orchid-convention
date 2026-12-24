@@ -85,6 +85,10 @@ For each written file, each covering pack's `lint` command runs on the whole fil
 
 At session start, `hook.sh baseline` records `HEAD` and the files already dirty. A compaction keeps the session's baseline, and so does a resumed session while `HEAD` is still the same. At every stop, `hook.sh gate` computes the change set with `scripts/orchid_scan.py`: every file that differs from the baseline commit (committed, staged, unstaged or untracked), minus files that were dirty at session start and unchanged since, narrowed to paths an installed pack covers. Its content hash is what a scan seals.
 
+Before the first write in another Git worktree or repository, the guard records the same baseline there and remembers the root for this session. It uses the paths in Claude Code's `Edit`, `Write` and `MultiEdit` calls and in Codex's `apply_patch`. If SessionStart missed the current checkout, the first write there also takes a baseline. A write the guard denies remembers nothing. Each checkout takes its first baseline under a lock in its own state, so a slow one never makes another checkout wait.
+
+Stop and gated SubagentStop check the current checkout, the one the session started in, and each remembered root that still exists. Each session keeps its list in a file of its own, `sessions/<SHA-256 of the session id>.json` under `~/.local/state/orchid-convention/` (or `XDG_STATE_HOME`, or `ORCHID_STATE_DIR`), because a session can change its folder or start outside any repository. Only the user can read that folder (`0700`, files `0600`). Session files and baselines that no hook has used for 30 days are removed; every hook run of a session keeps its own. A session whose payload has no id is not remembered: the gate checks only the folder it stops in, and the guard says so once. If a list or a remembered checkout's baseline can't be read, the gate says once that those changes may be unscanned and checks the rest. The gate lists the worktrees that need attention together. Run each set of commands as shown, including the `cd` into that worktree. Each worktree has its own strikes, scan marks, seals and exits, even for identical changes. **A different worktree edited only through shell commands is invisible to the guard and gate.**
+
 | State of the change set | Gate |
 | --- | --- |
 | empty | passes silently |
@@ -108,7 +112,7 @@ Buckets: `violation`, `standing`, `advisory`, `unknown-pattern`, `inconsistent`.
 
 ### State
 
-Strike counts, once-per-session notices, degraded-capability notes, session baselines, seals and recorded exits live in the repository's git dir (`.git/orchid-convention/`, or the worktree's git dir), so they never appear in `git status` and never get committed. The content of covered files that were already changed at session start is kept as unreferenced git objects, which git removes in time. `ORCHID_STATE_DIR` overrides the location. Outside a git repository there is no state: denials never escalate and notices repeat, and the guard says so.
+Strike counts, once-per-session notices, degraded-capability notes, session baselines, seals and recorded exits live in the repository's git dir (`.git/orchid-convention/`, or the worktree's git dir), so they never appear in `git status` and never get committed. The content of covered files that were already changed at session start is kept as unreferenced git objects, which git removes in time. `ORCHID_STATE_DIR` overrides the location. Each Git worktree uses a subdirectory named after the SHA-256 hash of its absolute root path. If you use this override, old state in the top directory is no longer read. A state folder that exists but can't be written counts as none. The gate then lets the turn end with one note instead of blocking, and `begin` and `seal` exit with status 3 and say so, because the gate could not see what they save. Outside a git repository there is no state: denials never escalate and notices repeat, and the guard says so.
 
 ## Fixture suites
 
