@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -149,6 +150,24 @@ class GateTest(unittest.TestCase):
         exits = (self.repo / ".git" / "orchid-convention" / "exits.jsonl").read_text()
         self.assertIn('"why": "unscanned"', exits)
         self.assertEqual(self.hook("gate"), {})
+
+    def test_blocks_for_a_missing_scan_do_not_use_up_those_for_violations(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.hook("gate")
+        self.hook("gate")
+        self.seal([])
+        self.assertEqual(self.hook("gate")["decision"], "block")
+        self.assertEqual(self.hook("gate")["decision"], "block")
+        self.assertIn("1 sealed convention violation", self.hook("gate")["systemMessage"])
+
+    def test_the_gate_asks_to_begin_before_a_scanner_that_runs_in_the_background(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        reason = self.hook("gate")["reason"]
+        self.assertLess(reason.index(" begin\n"), reason.index("scanner agent"))
+        skill = re.search(r"\S+/skills/convention-detect/SKILL\.md", reason)
+        self.assertTrue(Path(skill.group()).is_file())
 
     def test_scan_in_progress_is_silent(self):
         self.hook("baseline", event="SessionStart")

@@ -92,9 +92,9 @@ At session start, `hook.sh baseline` records `HEAD` and the files already dirty.
 | sealed `standing` (a rule broken in code this change did not write) | passes, says so once |
 | sealed `violations` | blocks with the list |
 | unsealed, scan in progress for this hash | passes silently |
-| unsealed | blocks with the exact scan commands |
+| unsealed | blocks with the exact scan commands. The agent runs `begin` itself, so the gate also waits for a scanner in the background |
 
-A block repeats at most twice per change-set hash. On the third stop the turn ends, the human is told once that the change leaves unscanned (or with violations), and the exit is appended to `exits.jsonl` in state. Degraded-capability notes, such as a missing linter, are surfaced once per session at stop. A missing baseline is reported, not silently treated as "no changes".
+A block repeats at most twice per change-set hash, counted apart for a missing scan and for violations. On the third stop the turn ends, the human is told once that the change leaves unscanned (or with violations), and the exit is appended to `exits.jsonl` in state. Degraded-capability notes, such as a missing linter, are surfaced once per session at stop. A missing baseline is reported, not silently treated as "no changes".
 
 Subagents are gated only when their type matches the `gated_agents` plugin option (a regular expression; `*` for all). The scanner itself is never gated.
 

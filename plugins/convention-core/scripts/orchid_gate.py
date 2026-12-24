@@ -38,6 +38,7 @@ import orchid_scan as scan  # noqa: E402
 
 ESCALATE_AFTER = 2
 SCAN_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "orchid_scan.py")
+SKILL = os.path.join(os.path.dirname(os.path.dirname(SCAN_SCRIPT)), "skills", "convention-detect", "SKILL.md")
 
 
 def subagent_gated(payload) -> bool:
@@ -70,9 +71,9 @@ def degraded_notes(repo, session):
     return out
 
 
-def strikes(repo, session, digest) -> int:
+def strikes(repo, session, digest, why) -> int:
     def fn(data):
-        key = f"{session}:{digest}"
+        key = f"{session}:{digest}:{why}"
         data[key] = {"n": data.get(key, {}).get("n", 0) + 1, "t": int(time.time())}
         oc._prune(data, 64)
         return data[key]["n"]
@@ -95,10 +96,12 @@ def instructions(session, digest, files) -> str:
     cmd = f"python3 \"{SCAN_SCRIPT}\" --session {session}"
     shown = "\n".join("  " + f for f in files[:20]) + ("\n  ..." if len(files) > 20 else "")
     return (f"The convention scan has not sealed this change set (hash {digest}, {len(files)} file(s)):\n{shown}\n\n"
-            "Spawn the convention-core scanner agent (or follow the convention-detect skill yourself) with "
-            f"these commands, run from the repository:\n  {cmd} begin\n  {cmd} rules\n  {cmd} sweep\n"
-            f"  {cmd} before <file>\n"
+            f"First run this yourself, from the repository. It makes the gate wait for the scan:\n  {cmd} begin\n\n"
+            "Then spawn the convention-core scanner agent with these commands. Do the scan yourself only if you "
+            "can't start one:\n"
+            f"  {cmd} rules\n  {cmd} sweep\n  {cmd} before <file>\n"
             f"  {cmd} seal --findings <findings.json>\n"
+            f"The steps and the findings format are in {SKILL}\n"
             "The scanner reports and never edits code. Then stop again.")
 
 
@@ -152,7 +155,7 @@ def gate(payload) -> dict:
             in_progress = (current.get("hash") == digest
                            and time.time() - current.get("time", 0) < scan.IN_PROGRESS_SECONDS)
             if not in_progress:
-                n = strikes(repo, session, digest)
+                n = strikes(repo, session, digest, "unscanned")
                 if n > ESCALATE_AFTER and repo.state.available:
                     if repo.state.once(session, f"unscanned:{digest}"):
                         messages.append(f"This change set ({digest}, {len(files)} file(s)) is leaving the session "
@@ -165,7 +168,7 @@ def gate(payload) -> dict:
             bad = [f for f in seal.get("findings", []) if f.get("bucket") == "violation"]
             listing = "\n".join(f"- {f.get('rule')} {f.get('file')}:{f.get('line', '?')} {f.get('evidence', '')}".rstrip()
                                 for f in bad[:30])
-            n = strikes(repo, session, digest)
+            n = strikes(repo, session, digest, "violations")
             if n > ESCALATE_AFTER and repo.state.available:
                 if repo.state.once(session, f"violations:{digest}"):
                     messages.append(f"This change set leaves the session with {len(bad)} sealed convention "
