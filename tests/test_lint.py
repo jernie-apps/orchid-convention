@@ -149,6 +149,21 @@ class LintTest(unittest.TestCase):
         self.lint("src/a.demo", "ok\n", session="s2")
         self.assertFalse(note.exists())
 
+    def test_lint_exemption_stays_in_its_own_repo(self):
+        self.install_fake()
+        self.repo_lints("## lint\nrun: repo\nreason: local hook\n")
+        self.assertEqual(self.lint("../outside.demo", "BAD\n").get("decision"), "block")
+
+    def test_lint_fields_must_be_in_the_same_section_outside_examples(self):
+        self.install_fake()
+        for text in ("## lint\nrun: repo\n## Migration notes\nreason: unrelated",
+                     "## lint\nrun: repo\n   #### Another section\nreason: unrelated",
+                     "```markdown\n## lint\nrun: repo\nreason: example\n```",
+                     "## lint\nrun: repo\n  ~~~~\n~~~\nreason: example\n~~~~"):
+            with self.subTest(text=text):
+                self.repo_lints(text)
+                self.assertEqual(self.lint("a.demo", "BAD\n").get("decision"), "block")
+
     def test_the_lint_setting_needs_a_reason(self):
         self.install_fake()
         self.repo_lints("## lint\nrun: repo\nreason:\n")

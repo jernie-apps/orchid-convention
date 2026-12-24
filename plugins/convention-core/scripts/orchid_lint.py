@@ -84,7 +84,7 @@ def run(event):
                                  f"for {pack.stack} files. Treat lint as not tested, not as passed.")
                 continue
             note_name = f"{pack.stack}.lint-missing"
-            own = oc.repo_lint(root, pack.stack)
+            own = git_root and oc.repo_lint(git_root, pack.stack)
             if own:
                 state.note(note_name, None)
                 if state.once(event.session, f"repo-lint:{pack.stack}"):

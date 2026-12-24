@@ -166,7 +166,7 @@ report: standing
 reason: The orders module moves to stores one screen at a time, until the end of March.
 ```
 
-The guard then compares the whole file before and after the write, and denies only a violation that the file did not have yet. A line that the write keeps, moves inside the file or indents again is old, if it broke the same rule before. A second copy of it is new, and so is a line whose text changes. When the guard can't tell what the file will be, for example because an edit doesn't match it, it checks the new text as if there were no block.
+The guard then compares the whole file before and after the write, and denies only a violation that the file did not have yet. A line that the write keeps, moves inside the file or indents again is old, if it broke the same rule before. A second copy of it is new, and so is a line whose text changes or moves from a path the pack excludes. The guard applies each step of a Codex patch in order, including moves and deletes. When the guard can't tell what the file will be, for example because an edit doesn't match it, it checks the new text as if there were no block.
 
 For the scan: without this block, touching a file makes every old violation in it a `violation`, and the gate blocks until all of them are fixed. With it, a violation that was there at the session baseline is `standing`, also after its line moved to another place or file. New violations still block, and so does an old line that breaks a rule only because it moved. Non-overridable rules ignore the setting. The block needs a `reason`. Remove it when the old code is gone.
 
@@ -178,7 +178,7 @@ run: repo
 reason: .claude/hooks/lint.sh formats the file and leaves out violations on the repo's baseline.
 ```
 
-Only the lint layer after a write is skipped, and the agent is told once per session. The guard, the scan and the gate still run. The block needs a `reason`.
+Only files in this Git repository skip the lint layer after a write, and the agent is told once per session. The guard, the scan and the gate still run. The `run` and `reason` fields must be under the same heading. Fenced examples are ignored.
 
 The sweep compares with the baseline itself. For a judged finding, the scanner compares with the file at the baseline (`orchid_scan.py before FILE`) and adds `"old": true`. `seal` ignores that on a line the change added, and in a new or renamed file every line counts as added.
 
