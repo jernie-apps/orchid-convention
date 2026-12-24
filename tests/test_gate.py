@@ -644,7 +644,9 @@ class GateTest(unittest.TestCase):
             self.hook("baseline", event="SessionStart", session=session)
         self.put("src/a.demo", "one\n")
         self.scan("begin", session="s2")
-        self.assertEqual(self.scan("seal", check=False).returncode, 1)
+        f = self.tmp / "bad.json"
+        f.write_text("not json")
+        self.assertEqual(self.scan("seal", "--findings", str(f), check=False).returncode, 1)
         self.assertEqual(self.hook("gate", session="s2"), {})
 
     def test_seal_rejects_standing_under_the_old_capitals(self):
@@ -664,6 +666,44 @@ class GateTest(unittest.TestCase):
         self.put("src/b.demo", "let Foo = 1\nfine\n")
         self.git("checkout", "--", "src/a.demo")
         self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "standing")])
+
+    def folder_in_other_capitals(self):
+        """Leave the folder as Src on disk while git goes on calling it src."""
+        if not (self.repo / "SRC").exists():
+            self.skipTest("this file system tells capitals apart")
+        (self.repo / "src").rename(self.repo / "moving")
+        (self.repo / "moving").rename(self.repo / "Src")
+
+    def test_a_copy_is_new_when_the_folder_has_other_capitals_on_disk(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.folder_in_other_capitals()
+        self.put("Src/a.demo", "let Foo = 1\nmore\n")
+        self.hook("baseline", event="SessionStart")
+        self.git("checkout", "--", "src/a.demo")
+        self.put("other/b.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "other/b.demo", 1, "violation")])
+
+    def test_an_ignored_file_is_still_there_when_the_folder_has_other_capitals_on_disk(self):
+        self.commit_then_start(a="x\n")
+        self.folder_in_other_capitals()
+        self.put(".gitignore", "a.demo\n")
+        self.git("rm", "-q", "--cached", "src/a.demo")
+        self.put("Src/a.demo", "SECRET=1\n")
+        self.assertEqual(self.buckets(), [("demo-security-001", "src/a.demo", 1, "violation")])
+
+    def test_a_seal_that_runs_out_of_time_does_not_keep_the_gate_quiet(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        self.scan("begin")
+        late = ("import subprocess, sys; sys.path.insert(0, sys.argv[1]); import orchid_scan as s\n"
+                "def git(*a, **k): raise subprocess.TimeoutExpired('git', 30)\n"
+                "s.git = git; sys.exit(s.main(['--session', 's1', 'seal', '--findings', 'none']))")
+        out = subprocess.run([sys.executable, "-c", late, str(SCAN.parent)], cwd=self.repo, env=self.env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 2)
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(self.hook("gate")["decision"], "block")
 
     def test_legacy_needs_a_reason(self):
         self.legacy("## legacy\nreport: standing\n")

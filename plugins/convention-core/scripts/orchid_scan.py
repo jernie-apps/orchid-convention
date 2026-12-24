@@ -46,7 +46,6 @@ import re
 import subprocess
 import sys
 import time
-import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -91,26 +90,27 @@ def names(root: str, *args) -> list:
     return [x for x in git(root, *args, "-z").split("\0") if x]
 
 
-def on_disk(root: str, rel: str) -> bool:
-    """Whether this repository has a file under exactly this name, tracked, ignored or neither.
+def still_there(root: str, paths) -> set:
+    """Those of the paths that are still files of this repository, tracked or not.
 
-    isfile alone also finds a.swift after its rename to A.swift on a file
-    system that ignores capitals, and files inside a submodule.
+    git calls a file deleted as soon as it stops tracking it, and the disk also
+    finds files that are not there under that name: a.swift after its rename to
+    A.swift, when the file system ignores capitals, and files inside a submodule.
     """
-    def plain(name):  # macOS can store an accent in another form than git prints
-        return unicodedata.normalize("NFC", name)
+    listed = {}
+    for name in names(root, "ls-files") + names(root, "ls-files", "--others", "--exclude-standard") if paths else []:
+        listed.setdefault(name.casefold(), []).append(name)
 
-    here = root
-    for part in rel.split("/"):
-        if here != root and os.path.lexists(os.path.join(here, ".git")):
-            return False
-        try:
-            if plain(part) not in map(plain, os.listdir(here)):
-                return False
-        except OSError:
-            return False
-        here = os.path.join(here, part)
-    return os.path.isfile(here)
+    def ours(rel):
+        full = os.path.join(root, rel)
+        folders = rel.split("/")[:-1]
+        return (os.path.isfile(full)
+                and not any(os.path.lexists(os.path.join(root, *folders[:n + 1], ".git")) for n in range(len(folders)))
+                and not any(name != rel and os.path.exists(os.path.join(root, name))
+                            and os.path.samefile(os.path.join(root, name), full)
+                            for name in listed.get(rel.casefold(), [])))
+
+    return {rel for rel in paths if ours(rel)}
 
 
 def dirty_paths(root: str, base: str) -> dict:
@@ -120,7 +120,8 @@ def dirty_paths(root: str, base: str) -> dict:
     """
     if base:
         diff = names(root, "diff", "--no-renames", "--name-status", base)
-        out = {rel: status != "D" or on_disk(root, rel) for status, rel in zip(diff[::2], diff[1::2])}
+        out = {rel: status != "D" for status, rel in zip(diff[::2], diff[1::2])}
+        out.update(dict.fromkeys(still_there(root, [rel for rel in out if not out[rel]]), True))
     else:
         out = dict.fromkeys(names(root, "ls-files"), True)
     out.update(dict.fromkeys(names(root, "ls-files", "--others", "--exclude-standard"), True))
@@ -222,11 +223,9 @@ class Repo:
         """
         if self._now is None:
             there = dirty_paths(self.root, self.base())
-            self._now = {}
-            for rel in sorted(set(there).union(self.dirty())):
-                if self.covered(rel):
-                    here = there[rel] if rel in there else on_disk(self.root, rel)
-                    self._now[rel] = (blob(self.root, rel) if here else "", rel in there)
+            rest = still_there(self.root, [rel for rel in self.dirty() if rel not in there and self.covered(rel)])
+            self._now = {rel: (blob(self.root, rel) if there.get(rel, rel in rest) else "", rel in there)
+                         for rel in sorted(set(there).union(self.dirty())) if self.covered(rel)}
         return self._now
 
     def legacy(self, rel: str, rule: dict) -> bool:
@@ -509,12 +508,12 @@ def main(argv) -> int:
                               "baseline": repo.baseline is not None, "session": repo.session}, indent=2))
         else:
             raise ScanError(f"unknown command '{cmd}'")
-    except (ScanError, OSError, ValueError) as e:
+    except (ScanError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"orchid_scan: {e}", file=sys.stderr)
         if cmd == "seal" and repo:
             # This session's scan is not going on any more, so the gate must ask again.
             repo.state.update("scanning.json", lambda d: d.clear() if d.get("session") == repo.session else None)
-        return 2 if isinstance(e, ScanError) and "git" in str(e) else 1
+        return 2 if isinstance(e, (ScanError, subprocess.SubprocessError)) and "git" in str(e) else 1
     return 0
 
 
