@@ -17,7 +17,7 @@ detect:
   file_glob: "**/*.swift"
   exclude_glob: "**/AppDependencies.swift"
   exclude_pattern: "^[[:space:]]*//|swiftlint:disable:this[[:space:]]+no_shared_singleton"
-  exclude_previous_pattern: "^[[:space:]]*//[[:space:]]*swiftlint:disable:next([[:space:]]+[a-z_0-9]+)*[[:space:]]+no_shared_singleton([[:space:]]|$)"
+  exclude_previous_pattern: "^[[:space:]]*//[[:space:]]*swiftlint:disable:next([[:space:]]+[A-Za-z_0-9]+)*[[:space:]]+no_shared_singleton([[:space:]]|$)"
   fragment_safe: true
 examples:
   good:

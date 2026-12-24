@@ -51,3 +51,21 @@ enum TestID: String {
 #> case good: a value built from other values
 #> path: AppTests/Session/SessionTests.swift
     let token = "\(UUID().uuidString)-\(UUID().uuidString)"
+#> case bad: a signed token behind an HTTP scheme
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let accessToken = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJl"
+#> case bad: a long value behind an HTTP scheme
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let authToken = "Basic ZGVtbzpub3QtYS1yZWFsLXBhc3N3b3Jk"
+#> case good: a short made-up value behind an HTTP scheme
+#> path: AppTests/Session/SessionTests.swift
+    let authToken = "Bearer abc123"
+#> case bad: a long dotted value whose last word starts with a capital
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    static let password = "correct.horsebattery.Password"
+#> case good: a made-up token with a known prefix, built at run time
+#> path: AppTests/Session/SessionTests.swift
+    let token = "ghp_\(UUID().uuidString)"

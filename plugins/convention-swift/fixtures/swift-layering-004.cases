@@ -66,3 +66,7 @@ struct LinkOpener {
 #> expect: swift-layering-004
         // swiftlint:disable:next force_cast - unrelated to no_shared_singleton
         let url = URLSession.shared
+#> case good: disable:next with a custom rule in capitals
+#> path: Sources/App/Services/LinkOpener.swift
+        // swiftlint:disable:next MyRule no_shared_singleton - system URL handler
+        UIApplication.shared.open(url)
