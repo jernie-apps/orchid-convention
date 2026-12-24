@@ -32,14 +32,52 @@ class Write:
     the inserted lines for an edit or patch hunk. whole is True when text is
     the entire file. starts holds the 1-based lines of text that do not follow
     the line before them in the file, because another edit or an unchanged line
-    lies between the two.
+    lies between the two. source is the file as it is now, which a patch can move
+    to path. edits are its (old text, new text, every) replacements, or for a
+    patch its (old lines, new lines) hunks.
     """
 
-    def __init__(self, path: str, text: str, whole: bool, starts=()):
+    def __init__(self, path: str, text: str, whole: bool, starts=(), edits=(), source: str = ""):
         self.path = path
         self.text = text
         self.whole = whole
         self.starts = set(starts)
+        self.edits = list(edits)
+        self.source = source or path
+
+    def rewritten(self):
+        """The whole file before and after this write, or None when that can't be told."""
+        before = ""
+        if os.path.isfile(self.source):
+            try:
+                before = Path(self.source).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return None
+        elif os.path.lexists(self.source):
+            return None  # A pipe, for example. Reading it could wait forever.
+        if self.whole:
+            return before, self.text
+        after = _patched(before, self.edits) if self.edits and len(self.edits[0]) == 2 else _edited(before, self.edits)
+        return None if after is None else (before, after)
+
+
+def _edited(text: str, edits):
+    for old, new, every in edits:
+        if not isinstance(old, str) or not isinstance(new, str) or (old not in text if old else text):
+            return None
+        text = text.replace(old, new, -1 if every else 1) if old else new
+    return text if edits else None
+
+
+def _patched(text: str, hunks):
+    lines, at = text.split("\n"), 0
+    for old, new in hunks:
+        at = next((i for i in range(at, len(lines) - len(old) + 1) if lines[i:i + len(old)] == old), None)
+        if at is None:
+            return None
+        lines[at:at + len(old)] = new
+        at += len(new)
+    return "\n".join(lines)
 
 
 class Event:
@@ -64,39 +102,41 @@ def _strings(value):
 
 
 def parse_apply_patch(patch: str):
-    """Yield (path, added_text, whole) for each file an apply_patch body touches."""
-    path, added, whole, starts, gap = None, [], False, set(), False
-
-    def flush():
-        if path is not None:
-            return Write(path, "\n".join(added) + ("\n" if added else ""), whole, starts)
-        return None
-
-    out = []
+    """Return a Write for each file an apply_patch body adds or updates."""
+    out, w, added, gap = [], None, [], False
     for line in patch.split("\n"):
         m = re.match(r"^\*\*\* (Add|Update|Delete) File: (.+)$", line)
         if m:
-            w = flush()
-            if w:
-                out.append(w)
             kind, target = m.group(1), m.group(2).strip()
-            path, added, whole = (None if kind == "Delete" else target), [], kind == "Add"
-            starts, gap = set(), False
+            w, added, gap = None, [], False
+            if kind != "Delete":
+                w = Write(target, "", kind == "Add")
+                out.append(w)
+            continue
+        if w is None:
             continue
         m = re.match(r"^\*\*\* Move to: (.+)$", line)
-        if m and path is not None:
-            path = m.group(1).strip()
+        if m:
+            w.path = m.group(1).strip()
             continue
-        if path is not None and line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("@@") or not w.edits:
+            w.edits.append(([], []))
+        old, new = w.edits[-1]
+        if line.startswith("+") and not line.startswith("+++"):
             added.append(line[1:])
+            new.append(line[1:])
             if gap:
-                starts.add(len(added))
+                w.starts.add(len(added))
             gap = False
-        elif not line.startswith("-"):
+            w.text = "\n".join(added) + "\n"
+        elif line.startswith("-"):
+            old.append(line[1:])
+        elif not line.startswith(("@@", "***")):
+            old.append(line[1:])
+            new.append(line[1:])
             gap = True
-    w = flush()
-    if w:
-        out.append(w)
+        else:
+            gap = True
     return out
 
 
@@ -122,7 +162,8 @@ def normalize(payload: dict) -> Event:
             if isinstance(ti.get("content"), str):
                 writes.append(Write(fp, ti["content"], True))
             elif isinstance(ti.get("new_string"), str):
-                writes.append(Write(fp, ti["new_string"], False))
+                writes.append(Write(fp, ti["new_string"], False,
+                                    edits=[(ti.get("old_string"), ti["new_string"], ti.get("replace_all") is True)]))
             elif isinstance(ti.get("edits"), list):
                 parts = [e.get("new_string", "") for e in ti["edits"] if isinstance(e, dict)]
                 parts = [p for p in parts if isinstance(p, str)]
@@ -130,12 +171,14 @@ def normalize(payload: dict) -> Event:
                 for p in parts:
                     starts.append(line)
                     line += p.count("\n") + 1
-                writes.append(Write(fp, "\n".join(parts), False, starts))
+                edits = [(e.get("old_string"), e.get("new_string"), e.get("replace_all") is True)
+                         for e in ti["edits"] if isinstance(e, dict)]
+                writes.append(Write(fp, "\n".join(parts), False, starts, edits))
             else:
                 writes.append(Write(fp, "", False))
     for w in writes:
-        p = w.path if os.path.isabs(w.path) else os.path.join(cwd, w.path)
-        w.path = os.path.realpath(p)
+        w.path, w.source = (os.path.realpath(p if os.path.isabs(p) else os.path.join(cwd, p))
+                            for p in (w.path, w.source))
     return Event(host, name, session, cwd, tool, writes)
 
 
