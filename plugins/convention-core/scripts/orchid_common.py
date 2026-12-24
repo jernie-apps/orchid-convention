@@ -239,14 +239,17 @@ def normalize(payload: dict) -> Event:
                   or payload.get("thread_id") or "no-session")
     name = str(payload.get("hook_event_name") or "")
     writes = []
-    patches = [m.group(0) for s in _strings(ti) for m in PATCH_RE.finditer(s.replace("\r\n", "\n"))]
+    fp = ti.get("file_path") or ti.get("path")
+    # A write that names its file is that write, also when its text has a patch in it.
+    names_file = isinstance(fp, str) and fp and not {"content", "new_string", "edits"}.isdisjoint(ti)
+    patches = [] if names_file else [
+        m.group(0) for s in _strings(ti) for m in PATCH_RE.finditer(s.replace("\r\n", "\n"))]
     if patches:
         host = "codex"
         for p in patches:
             writes.extend(parse_apply_patch(p))
     else:
         host = "claude"
-        fp = ti.get("file_path") or ti.get("path")
         if isinstance(fp, str) and fp:
             if isinstance(ti.get("content"), str):
                 writes.append(Write(fp, ti["content"], True))
