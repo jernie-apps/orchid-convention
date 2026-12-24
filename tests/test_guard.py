@@ -396,9 +396,8 @@ class LegacyTest(GuardHarness):
             example = newline.join(["let x = Foo()", 'let doc = """', "*** Begin Patch", "*** Add File: doc.txt", "+x",
                                     "*** End Patch", '"""', ""])
             with self.subTest(newline=newline):
-                self.assertEqual(self.decision(self.write("a.demo", example)), "deny")
-                self.assertEqual(self.decision(self.write("a.demo", example, tool="Edit")), "deny")
-                self.assertEqual(self.decision(self.write("a.demo", [example], tool="MultiEdit")), "deny")
+                for tool, text in (("Write", example), ("Edit", example), ("MultiEdit", [example])):
+                    self.assertEqual(self.decision(self.write("a.demo", text, f"{tool}{newline!r}", tool)), "deny")
 
     def test_a_secret_that_moves_to_where_the_rule_applies_is_denied(self):
         move = "*** Update File: src/Mock/a.demo\n*** Move to: src/a.demo\n@@\n secret = \"x\"\n+// moved\n"
