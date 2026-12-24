@@ -101,3 +101,7 @@ let API_KEY = "abc123"
 #> path: Sources/App/Auth/Session.swift
 #> expect: swift-security-001
 let myPassWord = "abc123"
+#> case bad: a type alias in capitals
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let apiKey: STRING = "sk_live_51H8xQ"

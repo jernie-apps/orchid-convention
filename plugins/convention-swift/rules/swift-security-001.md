@@ -13,10 +13,10 @@ severity: block
 introduced: 2026-10-25
 detect:
   method: regex
-  pattern: "[A-Za-z0-9_]*([Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"[^\"]+\""
+  pattern: "[A-Za-z0-9_]*([Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"[^\"]+\""
   file_glob: "**/*.swift"
   exclude_glob: "**/{Mock,Mocks,*Tests}/**"
-  exclude_pattern: "^[[:space:]]*//|(^|[^A-Za-z0-9_])case[[:space:]]|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)[A-Za-z]+[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"([a-z][A-Za-z]*\\.){1,2}([a-z][A-Za-z]*)?([Pp]assword|[Tt]oken|[Ss]ecret|[Aa]piKey)\"[^\"]*$|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)(token[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"token\"|apiKey[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"(apiKey|api_key)\")[^\"]*$"
+  exclude_pattern: "^[[:space:]]*//|(^|[^A-Za-z0-9_])case[[:space:]]|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)[A-Za-z]+[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"([a-z][A-Za-z]*\\.){1,2}([a-z][A-Za-z]*)?([Pp]assword|[Tt]oken|[Ss]ecret|[Aa]piKey)\"[^\"]*$|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)(token[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"token\"|apiKey[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"(apiKey|api_key)\")[^\"]*$"
   fragment_safe: true
 examples:
   good:

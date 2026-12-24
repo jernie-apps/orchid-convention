@@ -39,3 +39,15 @@ enum TestID {
 #> path: AppTests/Session/SessionTests.swift
 #> expect: swift-security-004
     static let password = "Correct.Horse.Battery.Staple.Password"
+#> case bad: a long password with an escaped backslash
+#> path: AppTests/Session/SessionTests.swift
+#> expect: swift-security-004
+    let password = "q8!Zt#2v%Lm9^Rw4&Yp7*Kd3\\G5"
+#> case good: accessibility identifiers as enum raw values
+#> path: AppUITests/Support/TestID.swift
+enum TestID: String {
+    case signUpConfirmPassword = "auth.signUp.confirmPassword"
+}
+#> case good: a value built from other values
+#> path: AppTests/Session/SessionTests.swift
+    let token = "\(UUID().uuidString)-\(UUID().uuidString)"

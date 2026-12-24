@@ -69,10 +69,10 @@
     },
     {
       "id": "swift-security-001",
-      "pattern": "[A-Za-z0-9_]*([Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"[^\"]+\"",
+      "pattern": "[A-Za-z0-9_]*([Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"[^\"]+\"",
       "file_glob": "**/*.swift",
       "exclude_glob": "**/{Mock,Mocks,*Tests}/**",
-      "exclude_pattern": "^[[:space:]]*//|(^|[^A-Za-z0-9_])case[[:space:]]|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)[A-Za-z]+[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"([a-z][A-Za-z]*\\.){1,2}([a-z][A-Za-z]*)?([Pp]assword|[Tt]oken|[Ss]ecret|[Aa]piKey)\"[^\"]*$|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)(token[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"token\"|apiKey[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"(apiKey|api_key)\")[^\"]*$",
+      "exclude_pattern": "^[[:space:]]*//|(^|[^A-Za-z0-9_])case[[:space:]]|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)[A-Za-z]+[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"([a-z][A-Za-z]*\\.){1,2}([a-z][A-Za-z]*)?([Pp]assword|[Tt]oken|[Ss]ecret|[Aa]piKey)\"[^\"]*$|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)(token[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"token\"|apiKey[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"(apiKey|api_key)\")[^\"]*$",
       "severity": "block",
       "overridable": false,
       "message": "Hardcoded secret literal. Read it from the Keychain, an uncommitted build configuration or a secrets service, and rotate it if it was ever committed. Non-overridable."
@@ -89,9 +89,9 @@
     },
     {
       "id": "swift-security-004",
-      "pattern": "[A-Za-z0-9_]*([Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"((sk|pk|rk)_(live|test)_|sk-|AIza|AKIA|ASIA|gh[a-z]_|github_pat_|glpat-|xox[a-z]-|npm_|hf_|shp[a-z][a-z]_|whsec_|SG\\.|ya29\\.|eyJ|[0-9]{8,10}:|[^\"[:space:]\\\\]{24,}\")",
+      "pattern": "[A-Za-z0-9_]*([Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd])[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"((sk|pk|rk)_(live|test)_|sk-|AIza|AKIA|ASIA|gh[a-z]_|github_pat_|glpat-|xox[a-z]-|npm_|hf_|shp[a-z][a-z]_|whsec_|SG\\.|ya29\\.|eyJ|[0-9]{8,10}:|([^\"[:space:]\\]|\\\\[^(]){24,}\")",
       "file_glob": "**/*Tests/**/*.swift",
-      "exclude_pattern": "^[[:space:]]*//|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let[[:space:]]+)[A-Za-z]+[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"([a-z][A-Za-z]*\\.){1,2}([a-z][A-Za-z]*)?([Pp]assword|[Tt]oken|[Ss]ecret|[Aa]piKey)\"[^\"]*$",
+      "exclude_pattern": "^[[:space:]]*//|^[[:space:]]*(([a-z]+[[:space:]]+)?static[[:space:]]+let|case)[[:space:]]+[A-Za-z]+[[:space:]]*(:[[:space:]]*[Ss][Tt][Rr][Ii][Nn][Gg][[:space:]]*)?=[[:space:]]*\"([a-z][A-Za-z]*\\.){1,2}([a-z][A-Za-z]*)?([Pp]assword|[Tt]oken|[Ss]ecret|[Aa]piKey)\"[^\"]*$",
       "severity": "block",
       "overridable": false,
       "message": "This looks like a real credential in a test. Use a short made-up value or read it from the environment, and rotate it if it was ever committed. Non-overridable."
