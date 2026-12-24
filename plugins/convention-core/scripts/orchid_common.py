@@ -387,7 +387,8 @@ def _repo_blocks(root: str, stack: str):
         return
     current, fields = None, {}
     fence = ""
-    for line in text.split("\n"):
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
         if fence:
             if re.fullmatch(r" {0,3}" + fence[0] + "{%d,}" % len(fence) + r"\s*", line):
                 fence = ""
@@ -397,10 +398,12 @@ def _repo_blocks(root: str, stack: str):
             fence = m.group(1)
             continue
         m = re.match(r"^ {0,3}#+(?:\s+(.*))?$", line)
-        if m:
+        setext = (i + 1 < len(lines) and re.fullmatch(r" {0,3}(?:-+|=+)[ \t]*", lines[i + 1])
+                  and re.match(r" {0,3}\S", line))
+        if m or setext:
             if current:
                 yield current, fields
-            current, fields = (m.group(1) or "").strip().strip("`"), {}
+            current, fields = ((m.group(1) or "") if m else line).strip().strip("`"), {}
             continue
         m = re.match(r"^\s*(override|report|run|reason):\s*(.*?)\s*$", line)
         if m and current:

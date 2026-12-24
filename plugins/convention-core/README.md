@@ -178,7 +178,7 @@ run: repo
 reason: .claude/hooks/lint.sh formats the file and leaves out violations on the repo's baseline.
 ```
 
-Only files in this Git repository skip the lint layer after a write, and the agent is told once per session. The guard, the scan and the gate still run. The `run` and `reason` fields must be under the same heading. Fenced examples are ignored.
+Only files in this Git repository skip the lint layer after a write, and the agent is told once per session. The guard, the scan and the gate still run. The `run` and `reason` fields must be under the same heading. A heading underlined with dashes or equals signs also starts a new section. Fenced examples are ignored.
 
 The sweep compares with the baseline itself. For a judged finding, the scanner compares with the file at the baseline (`orchid_scan.py before FILE`) and adds `"old": true`. `seal` ignores that on a line the change added, and in a new or renamed file every line counts as added.
 
