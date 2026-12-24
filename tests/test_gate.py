@@ -105,8 +105,8 @@ class GateTest(unittest.TestCase):
 
     def seal(self, findings, session="s1", check=True):
         f = self.tmp / "findings.json"
-        f.write_text(json.dumps({"findings": findings}))
-        self.scan("begin", session=session)
+        digest = self.scan("begin", session=session).stdout.strip()
+        f.write_text(json.dumps({"hash": digest, "findings": findings}))
         return self.scan("seal", "--findings", str(f), session=session, check=check)
 
     def test_change_set_respects_baseline_and_coverage(self):
@@ -418,6 +418,18 @@ class GateTest(unittest.TestCase):
         self.hook("baseline", event="SessionStart")
         self.assertEqual(self.scan("before", "src/link.demo").stdout, "")
 
+    def test_baseline_does_not_store_what_is_behind_a_linked_folder(self):
+        self.put("src/sub/a.demo", "ours\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "folder")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "a.demo").write_text("private\n")
+        shutil.rmtree(self.repo / "src/sub")
+        (self.repo / "src/sub").symlink_to(outside)
+        self.hook("baseline", event="SessionStart")
+        self.assertEqual(self.scan("before", "src/sub/a.demo").stdout, "")
+
     def test_legacy_follows_a_renamed_file_that_was_never_committed(self):
         self.legacy()
         self.put("src/a.demo", "let Foo = 1\n")
@@ -430,22 +442,25 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "violation")])
         self.assertEqual(self.hook("gate")["decision"], "block")
 
-    def test_seal_needs_the_scan_that_began(self):
+    def test_seal_takes_only_findings_made_for_this_code(self):
         self.hook("baseline", event="SessionStart")
+        f = self.tmp / "scan.json"
+
+        def seal(data):
+            f.write_text(json.dumps(data))
+            return self.scan("seal", "--findings", str(f), check=False)
+
         self.put("src/a.demo", "one\n")
-        f = self.tmp / "none.json"
-        f.write_text('{"findings": []}')
-        out = self.scan("seal", "--findings", str(f), check=False)
-        self.assertEqual(out.returncode, 1)
-        self.assertIn("begin", out.stderr)
-        self.scan("begin")
+        first = self.scan("begin").stdout.strip()
         self.put("src/a.demo", "one\ntwo\n")
-        out = self.scan("seal", "--findings", str(f), check=False)
-        self.assertEqual(out.returncode, 1)
-        self.assertIn("changed since", out.stderr)
-        self.scan("begin")
-        self.scan("begin", session="other")
-        self.assertEqual(self.scan("seal", "--findings", str(f)).returncode, 0)
+        second = self.scan("begin").stdout.strip()
+        # Two scans overlap in one session. The older one must not seal the newer code.
+        for data in ({"findings": []}, {"hash": first, "findings": []}):
+            out = seal(data)
+            self.assertEqual(out.returncode, 1, data)
+            self.assertIn("hash", out.stderr)
+        found = dict(self.judged, line=2)
+        self.assertEqual(json.loads(seal({"hash": second, "findings": [found]}).stdout)["verdict"], "violations")
 
     def test_a_standing_seal_does_not_outlive_the_fix(self):
         self.legacy()

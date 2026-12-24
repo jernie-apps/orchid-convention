@@ -119,9 +119,9 @@ class Repo:
         dirty = {}
         for rel in dirty_paths(self.root, base):
             if os.path.isfile(os.path.join(self.root, rel)):
-                # A link can point outside the repository; what is there is not ours to store.
-                link = os.path.islink(os.path.join(self.root, rel))
-                dirty[rel] = blob(self.root, rel, keep=bool(self.covered(rel)) and not link)
+                # A linked file or folder can lie outside the repository; what is there is not ours to store.
+                full = os.path.join(self.root, rel)
+                dirty[rel] = blob(self.root, rel, keep=bool(self.covered(rel)) and os.path.realpath(full) == full)
             else:
                 dirty[rel] = ""
         data = {"head": base, "dirty": dirty, "time": int(time.time())}
@@ -316,21 +316,6 @@ class Repo:
         self.mark_legacy(findings)
         return findings
 
-    def begin(self, digest: str):
-        def fn(data):
-            data[self.session] = {"hash": digest, "t": int(time.time())}
-            oc._prune(data)
-        return fn
-
-    def check_begun(self, digest: str) -> None:
-        """Refuse findings that were made for other code or other settings than the ones being sealed."""
-        begun = self.state.update("begun.json", lambda d: d.get(self.session))
-        if not begun:
-            raise ScanError("run begin first, then judge the files, then seal")
-        if begun.get("hash") != digest:
-            raise ScanError(f"the files or the settings changed since begin ({begun.get('hash')}, now {digest}); "
-                            "scan again from begin")
-
     def seal_path(self, digest: str) -> Path:
         return self.state.dir / "seals" / f"{digest}.json"
 
@@ -352,9 +337,12 @@ def _safe(s: str) -> str:
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in s)[:120] or "no-session"
 
 
-def validate_findings(repo, data, entries) -> list:
+def validate_findings(repo, digest, data, entries) -> list:
     if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
-        raise ScanError('findings file must be {"findings": [...]}')
+        raise ScanError('findings file must be {"hash": "...", "findings": [...]}')
+    if data.get("hash") != digest:
+        raise ScanError(f"the findings are for hash {data.get('hash')}, and this change set is {digest}. "
+                        "Put the hash that begin printed in the file; if the code changed since, scan again")
     changed = {rel for rel, _ in entries}
     known = changed | {x for x in git(repo.root, "ls-files", "-z").split("\0") if x} | set(repo.touched())
     out = []
@@ -451,15 +439,13 @@ def main(argv) -> int:
             print(json.dumps({"hash": digest, "findings": repo.sweep(entries, "--all" in args)}, indent=2))
         elif cmd == "begin":
             repo.state.update("scanning.json", lambda d: d.update(hash=digest, time=int(time.time())))
-            repo.state.update("begun.json", repo.begin(digest))
             print(digest)
         elif cmd == "seal":
             if args[:1] != ["--findings"] or len(args) < 2:
                 raise ScanError("seal needs --findings FILE")
             if not repo.state.available:
                 raise ScanError("no state directory; cannot seal")
-            repo.check_begun(digest)
-            scanner = validate_findings(repo, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
+            scanner = validate_findings(repo, digest, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
             mark_scanner_legacy(repo, scanner)
             findings = scanner + repo.sweep(entries)
             verdict = verdict_of(findings)
@@ -468,7 +454,6 @@ def main(argv) -> int:
             repo.seal_path(digest).parent.mkdir(exist_ok=True)
             repo.seal_path(digest).write_text(json.dumps(seal, indent=2))
             repo.state.update("scanning.json", lambda d: d.clear())
-            repo.state.update("begun.json", lambda d: d.pop(repo.session, None))
             print(json.dumps({"hash": digest, "verdict": verdict,
                               "counts": {b: sum(1 for f in findings if f["bucket"] == b) for b in BUCKETS}}))
         elif cmd == "status":
