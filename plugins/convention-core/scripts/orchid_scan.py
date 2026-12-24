@@ -22,6 +22,10 @@ The change set is every file that differs from the session baseline's commit
 at session start and have not changed since, narrowed to paths some installed
 pack covers. Without a baseline, HEAD is the base and the result says so.
 
+With a '## legacy' block in .orchid/conventions/<stack>.md, a violation that was
+already there at the session baseline is standing, also after its line moved.
+Non-overridable rules ignore the setting.
+
 The scanner never chooses the verdict. seal derives it: any violation (from
 the scanner or the sweep) gives 'violations'; otherwise any standing finding
 gives 'standing'; otherwise 'clean'. Exit 0 on success, 1 on a usage or
@@ -32,9 +36,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -160,6 +166,69 @@ class Repo:
             out.append(fm)
         return out
 
+    def base(self) -> str:
+        return head(self.root) if self.baseline is None else self.baseline.get("head", "")
+
+    def legacy(self, rel: str, rule: dict) -> bool:
+        """Whether old violations of this rule in this file are standing, not blocking."""
+        return rule["overridable"] and any(oc.repo_legacy(self.root, p.stack) for p in self.covered(rel)
+                                           if p.stack == rule["stack"])
+
+    def base_text(self, rel: str) -> str:
+        """The file at the session baseline, or '' when it was not there."""
+        base = self.base()
+        if not base:
+            return ""
+        proc = subprocess.run(["git", "-C", self.root, "show", f"{base}:{rel}"],
+                              capture_output=True, text=True, errors="replace", timeout=30)
+        return proc.stdout if proc.returncode == 0 else ""
+
+    def added_lines(self, rel: str):
+        """Line numbers this change set added to a file, or None when all of it is new."""
+        if not self.base_text(rel):
+            return None
+        out = set()
+        diff = git(self.root, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", self.base(), "--", rel)
+        for m in re.finditer(r"^@@ -[0-9,]+ \+([0-9]+)(?:,([0-9]+))? @@", diff, re.M):
+            start, count = int(m.group(1)), int(m.group(2) or 1)
+            out.update(range(start, start + count))
+        return out
+
+    def old_hits(self, rules) -> Counter:
+        """How often each line of code broke each rule at the baseline, in the files changed since."""
+        out = Counter()
+        for rel in dirty_paths(self.root, self.base()):
+            here = [r for r in self.applicable(rel) if r["id"] in rules]
+            text = self.base_text(rel) if here else ""
+            lines = text.split("\n")
+            for rule in here if text else []:
+                out.update((rule["id"], lines[n - 1].strip()) for n in vr.regex_hits(rule["detect"], text))
+        return out
+
+    def mark_legacy(self, findings):
+        """Turn sweep violations that were there at the baseline into standing findings.
+
+        Compares broken lines, not changed lines: a line that was fine in its old
+        file, or under a comment that has since gone, is a new violation. Lines
+        that stayed in place are matched first, so a copy is the new one.
+        """
+        by_id = {r["id"]: r for p in self.packs for r in self.rules(p)}
+        open_ = [f for f in findings if f["bucket"] == "violation" and self.legacy(f["file"], by_id[f["rule"]])]
+        if not open_:
+            return
+        old = self.old_hits({f["rule"] for f in open_})
+        added = {rel: self.added_lines(rel) for rel in {f["file"] for f in open_}}
+        text = {rel: Path(self.root, rel).read_text(encoding="utf-8", errors="replace").split("\n") for rel in added}
+
+        def moved(f):
+            return added[f["file"]] is None or f["line"] in added[f["file"]]
+
+        for f in sorted(open_, key=moved):
+            key = (f["rule"], text[f["file"]][f["line"] - 1].strip())
+            if old[key] > 0:
+                old[key] -= 1
+                f["bucket"] = "standing"
+
     def applicable(self, rel: str):
         out = []
         for pack in self.covered(rel):
@@ -204,6 +273,7 @@ class Repo:
                         bucket = "standing"
                     findings.append({"rule": rule["id"], "file": rel, "line": line, "bucket": bucket,
                                      "source": "sweep"})
+        self.mark_legacy(findings)
         return findings
 
     def seal_path(self, digest: str) -> Path:
@@ -244,6 +314,18 @@ def validate_findings(data, entries) -> list:
             raise ScanError(f"{where}: evidence must be a string")
         out.append(dict(f, source="scanner"))
     return out
+
+
+def mark_scanner_legacy(repo, findings) -> None:
+    """A judged violation that points at a line this change did not add is standing, where the repo allows it."""
+    for f in findings:
+        if f["bucket"] != "violation" or type(f.get("line")) is not int:
+            continue
+        rule = next((r for r in repo.applicable(f["file"]) if r["id"] == f["rule"]), None)
+        if rule and repo.legacy(f["file"], rule):
+            added = repo.added_lines(f["file"])
+            if added is not None and f["line"] not in added:
+                f["bucket"] = "standing"
 
 
 def verdict_of(findings) -> str:
@@ -297,6 +379,7 @@ def main(argv) -> int:
             if not repo.state.available:
                 raise ScanError("no state directory; cannot seal")
             scanner = validate_findings(json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
+            mark_scanner_legacy(repo, scanner)
             findings = scanner + repo.sweep(entries)
             verdict = verdict_of(findings)
             seal = {"hash": digest, "verdict": verdict, "time": int(time.time()), "session": repo.session,

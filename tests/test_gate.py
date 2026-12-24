@@ -212,6 +212,93 @@ class GateTest(unittest.TestCase):
         findings = json.loads(self.scan("sweep").stdout)["findings"]
         self.assertEqual([f["rule"] for f in findings], ["demo-security-001"])
 
+    def legacy(self, text="## legacy\nreport: standing\nreason: old code is being migrated\n"):
+        conv = self.repo / ".orchid" / "conventions"
+        conv.mkdir(parents=True, exist_ok=True)
+        (conv / "demo.md").write_text(text)
+
+    def commit_then_start(self, **files):
+        for name, text in files.items():
+            self.put(f"src/{name}.demo", text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old code")
+        self.hook("baseline", event="SessionStart")
+
+    def buckets(self):
+        findings = json.loads(self.scan("sweep").stdout)["findings"]
+        return [(f["rule"], f["file"], f["line"], f["bucket"]) for f in findings]
+
+    def test_old_violations_block_without_the_legacy_setting(self):
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nfine\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
+
+    def test_legacy_reports_old_violations_in_a_touched_file_as_standing(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "added above\nlet Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 2, "standing")])
+        self.assertEqual(json.loads(self.seal([]).stdout)["verdict"], "standing")
+        out = self.hook("gate")
+        self.assertNotIn("decision", out)
+        self.assertIn("1 standing finding", out["systemMessage"])
+
+    def test_legacy_still_blocks_new_violations(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nlet Foo = 2\n")
+        self.put("src/b.demo", "let Foo = 3\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "standing"),
+                                          ("demo-naming-001", "src/a.demo", 2, "violation"),
+                                          ("demo-naming-001", "src/b.demo", 1, "violation")])
+
+    def test_legacy_a_copy_of_an_old_violation_is_new(self):
+        self.legacy()
+        self.commit_then_start(a="fine\nlet Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nfine\nlet Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation"),
+                                          ("demo-naming-001", "src/a.demo", 3, "standing")])
+
+    def test_legacy_follows_code_that_moves_to_another_file(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\nfine\n")
+        (self.repo / "src/a.demo").unlink()
+        self.put("src/moved.demo", "\tlet Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/moved.demo", 1, "standing")])
+
+    def test_legacy_does_not_cover_a_line_that_was_fine_where_it_was(self):
+        path = self.tmp / "packs" / "convention-demo" / "rules" / "demo-naming-001.md"
+        path.write_text(path.read_text().replace('file_glob: "**/*.demo"',
+                                                 'file_glob: "**/*.demo"\n  exclude_glob: "**/ok/**"'))
+        self.legacy()
+        self.put("src/ok/a.demo", "let Foo = 1\n")
+        self.commit_then_start()
+        (self.repo / "src/ok/a.demo").unlink()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
+
+    def test_legacy_never_covers_a_non_overridable_rule(self):
+        self.legacy()
+        self.commit_then_start(a="SECRET=abc\n")
+        self.put("src/a.demo", "SECRET=abc\nfine\n")
+        self.assertEqual(self.buckets(), [("demo-security-001", "src/a.demo", 1, "violation")])
+
+    def test_legacy_scanner_findings_on_old_lines_are_standing(self):
+        self.legacy()
+        self.commit_then_start(a="old type\n")
+        self.put("src/a.demo", "old type\nnew type\n")
+        found = {"bucket": "violation", "rule": "demo-structure-001", "file": "src/a.demo", "evidence": "two types"}
+        for extra, verdict in (({"line": 1}, "standing"), ({"line": 2}, "violations"), ({}, "violations"),
+                               ({"line": 1, "rule": "demo-security-001"}, "violations")):
+            out = json.loads(self.seal([dict(found, **extra)]).stdout)
+            self.assertEqual(out["verdict"], verdict, extra)
+
+    def test_legacy_needs_a_reason(self):
+        self.legacy("## legacy\nreport: standing\n")
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nfine\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
+
     def test_rules_lists_only_judgement_rules(self):
         self.hook("baseline", event="SessionStart")
         self.put("src/a.demo", "x\n")

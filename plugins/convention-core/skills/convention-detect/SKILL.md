@@ -26,7 +26,7 @@ If a file changes after step 1, the hash changes and the seal will not match. Th
 | Bucket | Meaning | Blocks |
 | --- | --- | --- |
 | `violation` | An active, blocking rule broken in a file in this change set | yes |
-| `standing` | A `scope: full-repo` rule broken in a file this change set does not touch | no, reported |
+| `standing` | A `scope: full-repo` rule broken in a file this change set does not touch, or an old violation in a repo with a `## legacy` block | no, reported |
 | `advisory` | An advisory, deprecated, `warn` or `info` rule broken anywhere | no |
 | `unknown-pattern` | A recurring pattern no rule covers; raw material for a new rule | no |
 | `inconsistent` | The repository contradicts itself (two shapes for the same thing) | no |
@@ -48,6 +48,6 @@ A rule switched off in `.orchid/conventions/<stack>.md` with `override: global` 
 }
 ```
 
-- `bucket`, `file` (repo-relative) and `evidence` are required. `rule` is required for `violation`, `standing` and `advisory`. `line` is optional.
+- `bucket`, `file` (repo-relative) and `evidence` are required. `rule` is required for `violation`, `standing` and `advisory`. `line` is optional, but give it whenever you can: the line that breaks the rule, not the top of the file. In a repo with a `## legacy` block, `seal` uses it to tell an old violation from a new one. Always report `violation`; `seal` changes the bucket.
 - `violation` must name a file in the change set; anything else broken is `standing` or `advisory`.
 - An empty list is a valid result: `{"findings": []}`.

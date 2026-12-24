@@ -89,7 +89,7 @@ At session start, `hook.sh baseline` records `HEAD` and the files already dirty.
 | --- | --- |
 | empty | passes silently |
 | sealed `clean` | passes silently |
-| sealed `standing` (a full-repo rule broken in a file this change does not touch) | passes, says so once |
+| sealed `standing` (a rule broken in code this change did not write) | passes, says so once |
 | sealed `violations` | blocks with the list |
 | unsealed, scan in progress for this hash | passes silently |
 | unsealed | blocks with the exact scan commands |
@@ -157,6 +157,18 @@ reason: Generated protocol names come from the API schema.
 ```
 
 Only rules with `overridable: true` can be switched off this way.
+
+A repo that is moving old code to the rules can report the old violations without blocking on them:
+
+```markdown
+## legacy
+report: standing
+reason: The orders module moves to stores one screen at a time, until the end of March.
+```
+
+Without this block, touching a file makes every old violation in it a `violation`, and the gate blocks until all of them are fixed. With it, a violation that was there at the session baseline is `standing`, also after its line moved to another place or file. New violations still block, and so does an old line that breaks a rule only because it moved. Non-overridable rules ignore the setting. The block needs a `reason`. Remove it when the old code is gone.
+
+A judged finding is `standing` only when its `line` is one the change did not add. In a new or renamed file every line counts as added.
 
 ## Status
 

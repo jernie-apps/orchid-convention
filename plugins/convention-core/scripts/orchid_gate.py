@@ -9,7 +9,7 @@ a seal. Otherwise it blocks the end of the turn with the exact commands that
 scan and seal it. Outcomes for a sealed change set:
 
   clean       pass silently
-  standing    pass; a full-repo rule is broken outside this change, said once
+  standing    pass; code this change did not write breaks a rule, said once
   violations  block until fixed and rescanned
 
 Loop discipline: while a scan of this exact hash is in progress the gate
@@ -166,8 +166,8 @@ def gate(payload) -> dict:
         elif seal.get("verdict") == "standing":
             if repo.state.once(session, f"standing:{digest}"):
                 n = sum(1 for f in seal.get("findings", []) if f.get("bucket") == "standing")
-                messages.append(f"Convention scan: clean for this change; {n} standing finding(s) in files it "
-                                "does not touch (full-repo rules). Reported, not blocking.")
+                messages.append(f"Convention scan: clean for this change; {n} standing finding(s) in code it "
+                                "did not write. Reported, not blocking.")
     if messages:
         out["systemMessage"] = "Orchid convention gate:\n" + "\n".join("- " + m for m in messages)
     return out
