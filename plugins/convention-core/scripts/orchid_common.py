@@ -271,16 +271,17 @@ def _repo_blocks(root: str, stack: str):
     except (OSError, UnicodeDecodeError):
         return
     current, fields = None, {}
-    fence = ""
+    indent = fence = ""
     lines = text.split("\n")
     for i, line in enumerate(lines):
         if fence:
-            if re.fullmatch(r" {0,3}" + fence[0] + "{%d,}" % len(fence) + r"\s*", line):
+            if re.fullmatch(indent + fence[0] + "{%d,}" % len(fence) + r"\s*", line):
                 fence = ""
             continue
-        m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        m = re.match(r"^ {0,3}((?:(?:[-*+]|\d{1,9}[.)])\s+)*)(`{3,}|~{3,})", line)
         if m:
-            fence = m.group(1)
+            # In a list item the example is indented as far as the item's text, so its end is too.
+            indent, fence = r"\s*" if m.group(1) else " {0,3}", m.group(2)
             continue
         m = re.match(r"^ {0,3}#+(?:\s+(.*))?$", line)
         setext = (i + 1 < len(lines) and re.fullmatch(r" {0,3}(?:-+|=+)[ \t]*", lines[i + 1])
