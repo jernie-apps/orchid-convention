@@ -34,7 +34,8 @@ class Write:
     the line before them in the file, because another edit or an unchanged line
     lies between the two. source is the file as it is now, which a patch can move
     to path. edits are its (old text, new text, every) replacements, or for a
-    patch its (old lines, new lines) hunks.
+    patch its (section line, old lines, new lines, at the end) hunks, where a
+    new line is a text, or the index of the old line that stays.
     """
 
     def __init__(self, path: str, text: str, whole: bool, starts=(), edits=(), source: str = ""):
@@ -57,7 +58,7 @@ class Write:
             return None  # A pipe, for example. Reading it could wait forever.
         if self.whole:
             return before, self.text
-        after = _patched(before, self.edits) if self.edits and len(self.edits[0]) == 2 else _edited(before, self.edits)
+        after = _patched(before, self.edits) if self.edits and len(self.edits[0]) == 4 else _edited(before, self.edits)
         return None if after is None else (before, after)
 
 
@@ -70,14 +71,62 @@ def _edited(text: str, edits):
 
 
 def _patched(text: str, hunks):
-    lines, at = text.split("\n"), 0
-    for old, new in hunks:
-        at = next((i for i in range(at, len(lines) - len(old) + 1) if lines[i:i + len(old)] == old), None)
-        if at is None:
+    """The text after a patch, with each hunk where Codex puts it."""
+    lines, end = text.split("\n"), []
+    if lines[-1] == "":
+        end = [lines.pop()]
+    at, changes = 0, []
+    for section, old, new, last in hunks:
+        if section:
+            at = _seek(lines, [section], at)
+            if at is None:
+                return None
+            at += 1
+        if not old:
+            changes.append((len(lines), 0, new))
+            continue
+        found = _seek(lines, old, at, last)
+        if found is None and old[-1] == "":
+            # An empty line at the end of a hunk can stand for the end of the file.
+            old, new = old[:-1], ["" if line == len(old) - 1 else line for line in new]
+            new = new[:-1] if new and new[-1] == "" else new
+            found = _seek(lines, old, at, last)
+        if found is None:
             return None
-        lines[at:at + len(old)] = new
-        at += len(new)
-    return "\n".join(lines)
+        at, added = found, []
+        for line in new:
+            if isinstance(line, int):
+                changes.append((at, found + line - at, added))
+                at, added = found + line + 1, []
+            else:
+                added.append(line)
+        changes.append((at, found + len(old) - at, added))
+        at = found + len(old)
+    for found, count, new in reversed(sorted(changes, key=lambda change: change[0])):
+        lines[found:found + count] = new
+    return "\n".join(lines + end)
+
+
+_PLAIN = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"),
+                        **dict.fromkeys("\u2018\u2019\u201a\u201b", "'"),
+                        **dict.fromkeys("\u201c\u201d\u201e\u201f", '"'),
+                        **dict.fromkeys("\u00a0\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000", " ")})
+
+
+def _seek(lines, wanted, at, last=False):
+    """Where the wanted lines start, from line at on. Codex takes an exact match
+    first, then one with other spaces at the end, then at both ends, then with
+    other quotes and dashes."""
+    if not wanted:
+        return at
+    if last:
+        at = max(at, len(lines) - len(wanted))
+    for same in (str, str.rstrip, str.strip, lambda line: line.strip().translate(_PLAIN)):
+        have, want = [same(line) for line in lines[at:]], [same(line) for line in wanted]
+        for i in range(len(have) - len(want) + 1):
+            if have[i:i + len(want)] == want:
+                return at + i
+    return None
 
 
 class Event:
@@ -120,8 +169,10 @@ def parse_apply_patch(patch: str):
             w.path = m.group(1).strip()
             continue
         if line.startswith("@@") or not w.edits:
-            w.edits.append(([], []))
-        old, new = w.edits[-1]
+            w.edits.append([line[3:].rstrip() if line.startswith("@@ ") else "", [], [], False])
+        if line == "*** End of File":
+            w.edits[-1][3] = True
+        _, old, new, _ = w.edits[-1]
         if line.startswith("+") and not line.startswith("+++"):
             added.append(line[1:])
             new.append(line[1:])
@@ -132,8 +183,8 @@ def parse_apply_patch(patch: str):
         elif line.startswith("-"):
             old.append(line[1:])
         elif not line.startswith(("@@", "***")):
+            new.append(len(old))
             old.append(line[1:])
-            new.append(line[1:])
             gap = True
         else:
             gap = True

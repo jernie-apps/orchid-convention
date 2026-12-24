@@ -280,7 +280,10 @@ class LegacyTest(GuardHarness):
                                   **extra)})
 
     def patch(self, body, session="s1"):
-        text = f"*** Begin Patch\n*** Update File: src/a.demo\n@@\n{body}*** End Patch"
+        return self.send_patch(f"*** Update File: src/a.demo\n@@\n{body}", session)
+
+    def send_patch(self, body, session="s1"):
+        text = f"*** Begin Patch\n{body}*** End Patch"
         return self.run_hook({"session_id": session, "cwd": str(self.repo), "hook_event_name": "PreToolUse",
                               "tool_name": "apply_patch", "tool_input": {"command": text}})
 
@@ -338,6 +341,25 @@ class LegacyTest(GuardHarness):
         out = send("Domain")
         self.assertEqual(self.decision(out), "deny")
         self.assertNotIn("demo-naming-001", self.reason(out))
+
+    def test_a_patch_is_judged_where_codex_puts_it(self):
+        allowed = "func a() {\n// allow-next: naming\n  mark\n}\n"
+        self.put("src/a.demo", allowed + "func b() {\n  mark\n}\n")
+        section = "*** Update File: src/a.demo\n@@ func b() {\n+  let y = Foo()\n   mark\n"
+        self.assertEqual(self.decision(self.send_patch(section)), "deny")
+        self.assertEqual(self.send_patch(section.replace("b()", "a()")), {})
+        self.put("src/a.demo", allowed + "  mark\n")
+        end = "*** Update File: src/a.demo\n@@\n+  let y = Foo()\n   mark\n*** End of File\n"
+        self.assertEqual(self.decision(self.send_patch(end, session="s2")), "deny")
+        self.put("src/a.demo", "// allow-next: naming\n")
+        self.assertEqual(self.send_patch("*** Update File: src/a.demo\n@@\n+let y = Foo()\n", session="s3"), {})
+
+    def test_a_patch_with_other_spaces_or_quotes_still_finds_its_place(self):
+        for old, context in (("let a = 1  ", "let a = 1"), ("\tlet a = 1", "    let a = 1"),
+                             ("let a = \u201cb\u201d", 'let a = "b"')):
+            with self.subTest(old):
+                self.put("src/a.demo", f"{old}\nlet x = Foo()\n")
+                self.assertEqual(self.patch(f" {context}\n-let x = Foo()\n+    let x = Foo()\n"), {})
 
     def test_an_edit_that_does_not_match_the_file_gets_the_strict_check(self):
         self.assertEqual(self.decision(self.edit("not there\nlet x = Foo()\n", "let x = Foo()\n")), "deny")
