@@ -24,6 +24,7 @@ BASH = os.environ.get("ORCHID_TEST_BASH", "bash")
 
 GUARD = {"stack": "demo", "rules": [
     {"id": "demo-naming-001", "pattern": "(^|[^A-Za-z0-9_])Foo([^A-Za-z0-9_]|$)", "file_glob": "**/*.demo",
+     "exclude_previous_pattern": "allow-next: naming",
      "severity": "block", "overridable": True, "message": "Do not name things Foo."},
     {"id": "demo-security-001", "pattern": "secret[[:space:]]*=[[:space:]]*\"", "flags": "i",
      "file_glob": "**/*.demo", "exclude_glob": "**/Mock/**", "exclude_pattern": "^[[:space:]]*//",
@@ -82,6 +83,11 @@ class GuardTest(unittest.TestCase):
     def reason(out):
         h = out.get("hookSpecificOutput", {})
         return h.get("permissionDecisionReason") or h.get("additionalContext") or ""
+
+    def test_a_marker_on_the_line_above_excludes_one_line(self):
+        self.assertEqual(self.write("a.demo", "// allow-next: naming\nlet Foo = 1\n"), {})
+        out = self.write("a.demo", "// allow-next: naming\nlet Foo = 1\nlet Foo = 2\n")
+        self.assertIn("(line 3)", out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_clean_write_is_silent(self):
         self.assertEqual(self.write("src/a.demo", "let bar = 1\n"), {})

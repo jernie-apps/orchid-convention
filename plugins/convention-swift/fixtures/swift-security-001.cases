@@ -43,3 +43,33 @@ struct LoginViewModel {
     let password = "hunter22"
     func log(_ user: User) { print("login \(user.email)") }
 }
+#> case good: accessibility identifiers and field names that end in the same word
+#> path: Sources/App/Support/Identifiers.swift
+enum Identifiers {
+    static let loginPassword = "auth.login.password"
+    static let signUpConfirmPassword: String = "auth.signUp.confirmPassword"
+    static let token = "token"
+}
+#> case good: a made-up password in a unit test
+#> path: AppTests/SignUp/SignUpDraftTests.swift
+        draft.password = "Abcde1f"
+        draft.confirmedPassword = "Other1x"
+#> case bad: a real secret next to an identifier
+#> path: Sources/App/Support/Identifiers.swift
+#> expect: swift-security-001
+enum Identifiers {
+    static let loginPassword = "auth.login.password"
+    static let clientSecret = "s3cr3t"
+}
+#> case bad: an identifier and a secret on one line
+#> path: Sources/App/Support/Identifiers.swift
+#> expect: swift-security-001
+let loginPassword = "auth.login.password"; let apiKey = "sk_live_51H8xQ"
+#> case bad: dotted values that are not identifiers
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let authToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJl"
+#> case bad: the word password as a password
+#> path: Sources/App/Auth/Session.swift
+#> expect: swift-security-001
+let password = "password"

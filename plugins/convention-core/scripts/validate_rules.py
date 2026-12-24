@@ -483,6 +483,8 @@ def regex_hits(detect: dict, text: str):
     hits = grep_lines(detect["pattern"], text, icase)
     if hits and detect.get("exclude_pattern"):
         hits -= grep_lines(detect["exclude_pattern"], text, icase)
+    if hits and detect.get("exclude_previous_pattern"):
+        hits -= {n + 1 for n in grep_lines(detect["exclude_previous_pattern"], text, icase)}
     return hits
 
 
@@ -598,7 +600,7 @@ def check_guard(report: Report, pack_dir: Path, stack: str, rules: dict):
         report.fail(f"{path}: must be {{\"stack\": \"{stack}\", \"rules\": [...]}}")
         return
     allowed = {"id", "pattern", "flags", "file_glob", "exclude_glob", "exclude_pattern",
-               "severity", "overridable", "message"}
+               "exclude_previous_pattern", "severity", "overridable", "message"}
     listed = []
     before = report.failures
     for entry in guard["rules"]:
@@ -625,7 +627,7 @@ def check_guard(report: Report, pack_dir: Path, stack: str, rules: dict):
             continue
         if is_inert(rule):
             report.fail(f"{where}: rule state {rule['state']!r} is inert and must not be guarded")
-        for key in ("pattern", "flags", "file_glob", "exclude_glob", "exclude_pattern"):
+        for key in ("pattern", "flags", "file_glob", "exclude_glob", "exclude_pattern", "exclude_previous_pattern"):
             if entry.get(key, "") != det.get(key, ""):
                 report.fail(f"{where}: {key} {entry.get(key)!r} differs from the rule's {det.get(key)!r}")
         if entry.get("overridable") is not rule["overridable"]:
@@ -648,7 +650,7 @@ def check_guard(report: Report, pack_dir: Path, stack: str, rules: dict):
 def check_regex_rules(report: Report, rules: dict):
     for rid, rule in sorted(rules.items()):
         det = rule["detect"]
-        for key in ("pattern", "exclude_pattern"):
+        for key in ("pattern", "exclude_pattern", "exclude_previous_pattern"):
             if key in det:
                 check_ere(report, det[key], f"{rid} detect.{key}")
         if det["method"] != "regex":

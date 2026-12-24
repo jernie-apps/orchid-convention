@@ -65,6 +65,8 @@ def evaluate(pack, rel: str, text: str, overrides: dict):
             hits = grep_lines(rule["pattern"], text, icase)
             if hits and rule.get("exclude_pattern"):
                 hits -= grep_lines(rule["exclude_pattern"], text, icase)
+            if hits and rule.get("exclude_previous_pattern"):
+                hits -= {n + 1 for n in grep_lines(rule["exclude_previous_pattern"], text, icase)}
         except KeyError as e:
             notes.append(f"{rid}: guard.json entry lacks {e}; the rule was not checked")
             continue

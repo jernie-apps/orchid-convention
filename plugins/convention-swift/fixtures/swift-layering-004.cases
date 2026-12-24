@@ -32,3 +32,28 @@ struct OrderService {
 #> tool: Edit
 #> expect: swift-layering-004
         AnalyticsClient.shared.track(.cartOpened)
+#> case good: a justified exception on the line above, as SwiftLint writes it
+#> path: Sources/App/Services/LinkOpener.swift
+import UIKit
+
+struct LinkOpener {
+    func open(_ url: URL) {
+        // swiftlint:disable:next no_shared_singleton - system URL handler
+        UIApplication.shared.open(url)
+    }
+}
+#> case bad: disable:next covers one line, not the one after it
+#> path: Sources/App/Services/LinkOpener.swift
+#> expect: swift-layering-004
+struct LinkOpener {
+    func open(_ url: URL) {
+        // swiftlint:disable:next no_shared_singleton - system URL handler
+        let app = UIApplication.shared
+        AnalyticsClient.shared.track(.linkOpened)
+    }
+}
+#> case bad: disable:next for another rule
+#> path: Sources/App/Services/LinkOpener.swift
+#> expect: swift-layering-004
+        // swiftlint:disable:next force_cast - checked above
+        AnalyticsClient.shared.track(.linkOpened)

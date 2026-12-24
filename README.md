@@ -51,7 +51,7 @@ CI runs all three on Linux with the oldest supported Python and on macOS with th
 
 ## Status
 
-Built: the guard, lint and gate layers, the read-only scanner, the Codex adapter, the setup skill and the Swift pack (18 rules).
+Built: the guard, lint and gate layers, the read-only scanner, the Codex adapter, the setup skill and the Swift pack (19 rules).
 
 Tested in CI on Linux and macOS: 85 behaviour tests, every rule's good and bad fixtures run through the real hook, and the Swift scan corpus, where the regex sweep must find every planted sweep violation and none of the trap lines. Hook tests use recorded Claude Code and Codex payloads.
 

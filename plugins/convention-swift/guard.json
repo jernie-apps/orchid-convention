@@ -53,9 +53,10 @@
       "file_glob": "**/*.swift",
       "exclude_glob": "**/AppDependencies.swift",
       "exclude_pattern": "^[[:space:]]*//|swiftlint:disable:this[[:space:]]+no_shared_singleton",
+      "exclude_previous_pattern": "^[[:space:]]*//[[:space:]]*swiftlint:disable:next[[:space:]](.*[[:space:]])?no_shared_singleton([[:space:]]|$)",
       "severity": "block",
       "overridable": true,
-      "message": "No .shared outside the composition root. Create the dependency in AppDependencies.swift and pass it through an initializer or .environment. A justified Apple singleton needs a same-line // swiftlint:disable:this no_shared_singleton with the reason."
+      "message": "No .shared outside the composition root. Create the dependency in AppDependencies.swift and pass it through an initializer or .environment. A justified Apple singleton needs // swiftlint:disable:this no_shared_singleton with the reason, or disable:next on the line above, written in the same edit."
     },
     {
       "id": "swift-naming-001",
@@ -71,8 +72,8 @@
       "pattern": "[A-Za-z0-9_]*(api_?key|secret|token|password|passwd)[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"[^\"]+\"",
       "flags": "i",
       "file_glob": "**/*.swift",
-      "exclude_glob": "**/{Mock,Mocks}/**",
-      "exclude_pattern": "^[[:space:]]*//|(^|[^A-Za-z0-9_])case[[:space:]]",
+      "exclude_glob": "**/{Mock,Mocks,*Tests}/**",
+      "exclude_pattern": "^[[:space:]]*//|(^|[^A-Za-z0-9_])case[[:space:]]|^[^\"]*=[[:space:]]*\"([a-z_]+\\.)+[a-z_]*(api_?key|secret|token|password|passwd)\"[^\"]*$|^[^\"]*=[[:space:]]*\"(api_?key|token)\"[^\"]*$",
       "severity": "block",
       "overridable": false,
       "message": "Hardcoded secret literal. Read it from the Keychain, an uncommitted build configuration or a secrets service, and rotate it if it was ever committed. Non-overridable."
@@ -86,6 +87,16 @@
       "severity": "block",
       "overridable": false,
       "message": "Personal-data field interpolated into a log call. Log a non-personal id instead, or redact with os.Logger privacy: .private. Non-overridable."
+    },
+    {
+      "id": "swift-security-004",
+      "pattern": "[A-Za-z0-9_]*(api_?key|secret|token|password|passwd)[[:space:]]*(:[[:space:]]*String[[:space:]]*)?=[[:space:]]*\"((sk|pk|rk)_(live|test)_|AIza|AKIA|gh[a-z]_|github_pat_|xox[a-z]-|eyJ|[A-Za-z0-9+/_=.-]{32,}\")",
+      "flags": "i",
+      "file_glob": "**/*Tests/**/*.swift",
+      "exclude_pattern": "^[[:space:]]*//|^[^\"]*=[[:space:]]*\"([a-z_]+\\.)+[a-z_]*(api_?key|secret|token|password|passwd)\"[^\"]*$",
+      "severity": "block",
+      "overridable": false,
+      "message": "This looks like a real credential in a test. Use a short made-up value or read it from the environment, and rotate it if it was ever committed. Non-overridable."
     },
     {
       "id": "swift-structure-001",

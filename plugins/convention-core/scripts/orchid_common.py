@@ -146,7 +146,10 @@ def rel_to(path: str, root: str) -> str:
 
 
 def glob_regex(glob: str) -> re.Pattern:
-    """'**/' is zero or more directories, '**' anything, '*' and '?' stay inside one segment."""
+    """'**/' is zero or more directories, '**' anything, '*' and '?' stay inside one segment.
+
+    '{a,*b}' is any of its parts; a part may hold '*' but nothing else special.
+    """
     out, i = [], 0
     while i < len(glob):
         if glob.startswith("**/", i):
@@ -163,7 +166,7 @@ def glob_regex(glob: str) -> re.Pattern:
             i += 1
         elif glob[i] == "{" and "}" in glob[i:]:
             j = glob.index("}", i)
-            out.append("(?:" + "|".join(re.escape(x) for x in glob[i + 1:j].split(",")) + ")")
+            out.append("(?:" + "|".join(re.escape(x).replace(r"\*", "[^/]*") for x in glob[i + 1:j].split(",")) + ")")
             i = j + 1
         else:
             out.append(re.escape(glob[i]))
