@@ -87,7 +87,7 @@ At session start, `hook.sh baseline` records `HEAD` and the files already dirty.
 
 Before the first write in another Git worktree or repository, the guard records the same baseline there and remembers the root for this session. It uses the paths in Claude Code's `Edit`, `Write` and `MultiEdit` calls and in Codex's `apply_patch`. If SessionStart missed the current checkout, the first write there also takes a baseline.
 
-Stop and gated SubagentStop check the current checkout and each remembered root that still exists. The gate lists the worktrees that need attention together. Run each set of commands as shown, including the `cd` into that worktree. Each worktree has its own strikes, scan marks, seals and exits, even for identical changes. **A different worktree edited only through shell commands is invisible to the guard and gate.**
+Stop and gated SubagentStop check the current checkout, the one the session started in, and each remembered root that still exists. The list is kept for the user, in `~/.local/state/orchid-convention/` (or under `XDG_STATE_HOME`), because a session can change its folder or start outside any repository. The gate lists the worktrees that need attention together. Run each set of commands as shown, including the `cd` into that worktree. Each worktree has its own strikes, scan marks, seals and exits, even for identical changes. **A different worktree edited only through shell commands is invisible to the guard and gate.**
 
 | State of the change set | Gate |
 | --- | --- |

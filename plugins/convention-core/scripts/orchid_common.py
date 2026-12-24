@@ -449,16 +449,19 @@ class State:
 
     Lives in the repository's git dir (never committed, never in git status),
     or ORCHID_STATE_DIR when set. Outside git there is no safe place, so state
-    is unavailable and callers must say so rather than pretend.
+    is unavailable and callers must say so rather than pretend. The shared state
+    belongs to the user, for what a session does in more than one repository.
     """
 
-    def __init__(self, root: str):
+    def __init__(self, root: str, shared=False):
         self.dir = None
         env = os.environ.get("ORCHID_STATE_DIR")
         if env:
             self.dir = Path(env)
             if root:
                 self.dir /= hashlib.sha256(os.fsencode(root)).hexdigest()
+        elif shared:
+            self.dir = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) / "orchid-convention"
         elif root:
             try:
                 out = subprocess.run(["git", "-C", root, "rev-parse", "--absolute-git-dir"],

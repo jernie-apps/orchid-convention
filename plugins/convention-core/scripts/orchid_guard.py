@@ -209,7 +209,7 @@ def decide(event):
     if not blocks or (not nonneg and max_strike > ESCALATE_AFTER and event.host == "claude"):
         import orchid_scan as scan
         try:
-            scan.remember(event.cwd, event.session, states)
+            scan.remember(event.session, states)
         except (OSError, ValueError, scan.ScanError, subprocess.SubprocessError) as e:
             notes.append(f"could not record the worktree baseline ({e}); the gate may miss changes")
     return blocks, warns, notes, max_strike, nonneg, any_covered

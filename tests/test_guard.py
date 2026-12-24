@@ -56,6 +56,7 @@ class GuardHarness(unittest.TestCase):
         self.repo = Path(os.path.realpath(self.repo))
         self.env = dict(os.environ, ORCHID_PACKS=str(self.tmp / "packs"), ORCHID_PYTHON=sys.executable)
         self.env.pop("ORCHID_STATE_DIR", None)
+        self.env["XDG_STATE_HOME"] = str(self.tmp / "user-state")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)

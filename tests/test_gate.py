@@ -75,7 +75,8 @@ class GateTest(unittest.TestCase):
         self.put("README.md", "x\n")
         self.git("add", "-A")
         self.git("commit", "-qm", "init")
-        self.env = dict(os.environ, ORCHID_PACKS=str(self.tmp / "packs"), ORCHID_PYTHON=sys.executable)
+        self.env = dict(os.environ, ORCHID_PACKS=str(self.tmp / "packs"), ORCHID_PYTHON=sys.executable,
+                        XDG_STATE_HOME=str(self.tmp / "user-state"))
         for k in ("ORCHID_STATE_DIR", "CLAUDE_PLUGIN_OPTION_GATED_AGENTS", "ORCHID_GATED_AGENTS"):
             self.env.pop(k, None)
 
@@ -115,11 +116,11 @@ class GateTest(unittest.TestCase):
         self.git("worktree", "add", "--quiet", "--detach", str(root))
         return root
 
-    def guard(self, path, tool="Write"):
+    def guard(self, path, tool="Write", **extra):
         fields = {"Write": {"content": "new\n"}, "Edit": {"old_string": "fine", "new_string": "new"},
                   "MultiEdit": {"edits": [{"old_string": "fine", "new_string": "new"}]}}
         return self.hook("guard", event="PreToolUse", tool_name=tool,
-                         tool_input=dict(fields[tool], file_path=str(path)))
+                         tool_input=dict(fields[tool], file_path=str(path)), **extra)
 
     def test_worktree_prewrite_baseline_and_commands_with_spaces(self):
         self.hook("baseline", event="SessionStart")
@@ -190,6 +191,28 @@ class GateTest(unittest.TestCase):
         self.assertIn("local.demo", out["reason"])
         self.assertNotIn(str(other), out["reason"])
 
+    def test_worktree_is_checked_when_the_cwd_moves_or_is_in_no_repo(self):
+        self.hook("baseline", event="SessionStart")
+        other, plain = self.linked(), self.tmp / "plain"
+        plain.mkdir()
+        self.put("local.demo", "local\n")
+        out = self.hook("gate", cwd=str(other))
+        self.assertIn("local.demo", out["reason"])
+        self.assertEqual(self.guard(other / "a.demo", cwd=str(plain)), {})
+        (other / "a.demo").write_text("new\n")
+        out = self.hook("gate", cwd=str(plain))
+        self.assertIn("local.demo", out["reason"])
+        self.assertIn("a.demo", out["reason"])
+        self.assertNotIn("systemMessage", out)
+
+    def test_worktree_that_cannot_be_remembered_is_said_and_the_cwd_still_checked(self):
+        self.env["XDG_STATE_HOME"] = str(self.repo / "README.md")
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        self.assertIn("the gate may miss changes", self.guard(other / "a.demo")["systemMessage"])
+        self.put("local.demo", "local\n")
+        self.assertIn("local.demo", self.hook("gate")["reason"])
+
     def test_worktree_cwd_only_keeps_the_session_start_baseline(self):
         self.put("existing.demo", "dirty\n")
         self.hook("baseline", event="SessionStart")
@@ -213,7 +236,7 @@ class GateTest(unittest.TestCase):
         self.hook("baseline", event="SessionStart")
         other = self.linked()
         self.assertEqual(self.guard(other / "a.demo"), {})
-        registry = self.repo / ".git" / "orchid-convention" / "worktrees.json"
+        registry = self.tmp / "user-state" / "orchid-convention" / "worktrees.json"
         self.assertTrue(registry.is_file())
         registry.write_text('{"s1": {"roots": [null, 7, "relative", "/bad\\u0000path"]}}')
         self.put("local.demo", "new\n")

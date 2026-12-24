@@ -124,39 +124,33 @@ def gate(payload) -> dict:
     session = oc.session_id(payload)
     if payload.get("hook_event_name") == "SubagentStop" and not subagent_gated(payload):
         return {}
+    shared = oc.State("", shared=True)
+    here, reasons, notes = None, [], []
+    others = scan.written_roots(session)
     try:
-        repo = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
+        here = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
+        others.discard(here.root)
+        if not here.state.available and shared.once(session, "gate-no-state"):
+            notes.append("Orchid convention gate did not run: no writable state in the git dir, "
+                         "so scans cannot be sealed. This turn ends unscanned.")
     except scan.ScanError as e:
-        st = oc.State("")
-        if st.once(session, "gate-no-repo"):
-            return {"systemMessage": f"Orchid convention gate did not run: {e}. Nothing was scanned."}
-        return {}
-    if not repo.state.available:
-        if oc.State("").once(session, "gate-no-state"):
-            return {"systemMessage": "Orchid convention gate did not run: no writable state in the git dir, "
-                                     "so scans cannot be sealed. This turn ends unscanned."}
-        return {}
-    roots = scan.worktrees(repo.state.read("worktrees.json"), session) - {repo.root}
-    reasons, notes = [], []
-    for root in [repo.root] + sorted(roots):
+        if not others and shared.once(session, "gate-no-repo"):
+            notes.append(f"Orchid convention gate did not run: {e}. Nothing was scanned.")
+    for root in ([here.root] if here and here.state.available else []) + sorted(others):
         try:
-            if root == repo.root:
-                current = repo
-            else:
-                if not os.path.isdir(root):
-                    continue
-                current = scan.Repo(root, session)
-                if current.root != root or not current.state.available or current.baseline is None:
-                    continue
-            result = check_repo(current, session)
+            repo = here if here and root == here.root else scan.Repo(root, session) if os.path.isdir(root) else None
+            # A checkout can be gone, or be part of another one now.
+            if repo is None or repo.root != root or (repo is not here and repo.baseline is None):
+                continue
+            result = check_repo(repo, session)
         except (OSError, ValueError, TypeError, AttributeError, scan.ScanError, subprocess.SubprocessError):
-            if repo.state.once(session, "gate-worktree-unreadable"):
+            if shared.once(session, f"gate-unreadable:{root}"):
                 notes.append(f"Orchid convention gate could not check {root}. Its changes may be unscanned.")
             continue
         if result.get("decision") == "block":
             reasons.append(f"Worktree {root}\n" + result["reason"])
         if result.get("systemMessage"):
-            notes.append((f"{root}: " if roots else "") + result["systemMessage"])
+            notes.append((f"{root}: " if others else "") + result["systemMessage"])
     out = {}
     if reasons:
         out.update(decision="block", reason="\n\n".join(reasons))
@@ -236,6 +230,7 @@ def main(argv) -> int:
                 repo = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
                 if not same_work(repo, payload.get("source")):
                     repo.record_baseline()
+                scan.remember(session, {repo.root: repo.state})
             except scan.ScanError:
                 pass
             return 0

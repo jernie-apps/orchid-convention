@@ -153,50 +153,43 @@ def baseline_path(state, session):
     return state.dir / "baselines" / f"{_safe(session)}.json"
 
 
-def worktrees(data, session):
-    entry = data.get(session)
+def written_roots(session):
+    """The checkouts this session started in or wrote to. The agent can change its cwd, so this is not in one of them."""
+    entry = oc.State("", shared=True).read("worktrees.json").get(session)
     roots = entry.get("roots") if isinstance(entry, dict) else None
     if not isinstance(roots, list):
         return set()
     return {r for r in roots if isinstance(r, str) and os.path.isabs(r) and "\0" not in r}
 
 
-def remember(cwd, session, states):
+def remember(session, states):
     """Capture the first write in each checkout before the host can change it."""
     roots = set(states) - {""}
-    if not roots:
-        return
-    cwd = os.path.realpath(cwd)
-    home = cwd if cwd in roots else oc.repo_root(cwd)
-    state = states.get(home) or oc.State(home)
-    others = roots - {home}
 
     def known(root):
         return states[root].available and baseline_path(states[root], session).is_file()
 
-    if all(map(known, roots)) and (not others or others <= worktrees(state.read("worktrees.json"), session)):
+    if roots <= written_roots(session) and all(map(known, roots)):
         return
+    failed = []
 
     def add(data):
         # Two tools can reach a new checkout at once. Only the first takes its baseline.
-        remembered = worktrees(data, session)
-        ok = True
-        for root in roots:
+        for root in sorted(roots):
             try:
-                if not states[root].available:
-                    ok = False
-                    continue
                 if not known(root):
                     Repo(root, session).record_baseline()
-                if root != home:
-                    remembered.add(root)
+                if not known(root):
+                    failed.append(root)
             except (OSError, ValueError, ScanError, subprocess.SubprocessError):
-                ok = False
-        data[session] = {"roots": sorted(remembered), "t": int(time.time())}
-        oc._prune(data)
-        return ok
-    if not state.update("worktrees.json", add) and state.once(session, "worktree-baseline"):
-        raise ScanError("could not save every worktree for this session")
+                failed.append(root)
+        data[session] = {"roots": sorted((written_roots(session) | roots) - set(failed)), "t": int(time.time())}
+        oc._prune(data, 64)
+        return True
+    if not oc.State("", shared=True).update("worktrees.json", add):
+        raise ScanError("no folder to remember it in")
+    if failed:
+        raise ScanError("no state in " + ", ".join(failed))
 
 
 class Repo:

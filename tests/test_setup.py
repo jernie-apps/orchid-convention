@@ -31,6 +31,7 @@ class SetupTest(unittest.TestCase):
         self.env = dict(os.environ, ORCHID_PACKS=str(REPO / "plugins" / "convention-swift"),
                         ORCHID_PYTHON=sys.executable)
         self.env.pop("ORCHID_STATE_DIR", None)
+        self.env["XDG_STATE_HOME"] = str(self.tmp / "user-state")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
