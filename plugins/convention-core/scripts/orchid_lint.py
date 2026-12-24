@@ -83,14 +83,15 @@ def run(event):
                     notes.append(f"{pack.stack}: the pack declares no linter, so the lint layer does not run "
                                  f"for {pack.stack} files. Treat lint as not tested, not as passed.")
                 continue
+            note_name = f"{pack.stack}.lint-missing"
             own = oc.repo_lint(root, pack.stack)
             if own:
+                state.note(note_name, None)
                 if state.once(event.session, f"repo-lint:{pack.stack}"):
                     notes.append(f"{pack.stack}: this repository lints its own files, so the lint layer does not "
                                  f"run for them. Its reason: {own}")
                 continue
             tool = lint["tool"]
-            note_name = f"{pack.stack}.lint-missing"
             if shutil.which(tool) is None:
                 why = (lint.get("missing") or f"{tool} is not on PATH").rstrip()
                 if why[-1] not in ".!?":

@@ -141,6 +141,14 @@ class LintTest(unittest.TestCase):
         self.assertFalse(self.log.exists(), "the pack's linter must not run")
         self.assertEqual(self.lint("src/b.demo", "BAD line\n"), {}, "said once per session")
 
+    def test_the_lint_setting_clears_a_note_about_a_missing_linter(self):
+        self.lint("src/a.demo", "ok\n")
+        note = self.repo / ".git" / "orchid-convention" / "degraded" / "demo.lint-missing"
+        self.assertTrue(note.exists())
+        self.repo_lints("## lint\nrun: repo\nreason: scripts/lint.sh knows the old violations\n")
+        self.lint("src/a.demo", "ok\n", session="s2")
+        self.assertFalse(note.exists())
+
     def test_the_lint_setting_needs_a_reason(self):
         self.install_fake()
         self.repo_lints("## lint\nrun: repo\nreason:\n")
