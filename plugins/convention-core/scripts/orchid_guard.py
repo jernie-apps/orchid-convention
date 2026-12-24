@@ -167,13 +167,15 @@ def decide(event):
     packs, problems = oc.discover_packs()
     notes = list(problems)
     blocks, warns, max_strike, nonneg = [], [], 0, False
+    roots = {path: oc.repo_root(path) for path in event.paths}
+    states = {root: oc.State(root) for root in set(roots.values())}
     state = None
     any_covered = False
     for w in event.writes:
-        git_root = oc.repo_root(w.path)
+        git_root = roots[w.path]
         root = git_root or os.path.realpath(event.cwd)
         rel = oc.rel_to(w.path, root)
-        state = state or oc.State(git_root)
+        state = states[git_root]
         covering = [p for p in packs if p.covers(rel)]
         if not covering:
             continue
@@ -204,6 +206,12 @@ def decide(event):
             clear_strikes(state, event.session, rel)
     if not packs and event.writes and (state or oc.State("")).once(event.session, "no-packs"):
         notes.append("convention-core found no stack pack; nothing is enforced. Install one such as convention-swift.")
+    if not blocks or (not nonneg and max_strike > ESCALATE_AFTER and event.host == "claude"):
+        import orchid_scan as scan
+        try:
+            scan.remember(event.cwd, event.session, states)
+        except (OSError, ValueError, scan.ScanError, subprocess.SubprocessError) as e:
+            notes.append(f"could not record the worktree baseline ({e}); the gate may miss changes")
     return blocks, warns, notes, max_strike, nonneg, any_covered
 
 

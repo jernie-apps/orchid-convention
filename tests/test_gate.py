@@ -110,6 +110,115 @@ class GateTest(unittest.TestCase):
         f.write_text(json.dumps({"hash": digest, "findings": findings}))
         return self.scan("seal", "--findings", str(f), session=session, check=check)
 
+    def linked(self, name="other worktree"):
+        root = self.tmp / name
+        self.git("worktree", "add", "--quiet", "--detach", str(root))
+        return root
+
+    def guard(self, path, tool="Write"):
+        fields = {"Write": {"content": "new\n"}, "Edit": {"old_string": "fine", "new_string": "new"},
+                  "MultiEdit": {"edits": [{"old_string": "fine", "new_string": "new"}]}}
+        return self.hook("guard", event="PreToolUse", tool_name=tool,
+                         tool_input=dict(fields[tool], file_path=str(path)))
+
+    def test_worktree_prewrite_baseline_and_commands_with_spaces(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.linked("a friend's worktree")
+        (other / "dirty.demo").write_text("already here\n")
+        path = other / "src/old.demo"
+        self.assertEqual(self.guard(path, "Edit"), {})
+        path.write_text("new\n")
+        self.assertEqual(self.guard(other / "second.demo"), {})
+        (other / "second.demo").write_text("new\n")
+        subprocess.run(["git", "-C", str(other), "commit", "-qam", "work"], check=True)
+        out = self.hook("gate")
+        self.assertEqual(out.get("decision"), "block")
+        reason = out["reason"]
+        self.assertIn(str(other), reason)
+        self.assertIn("src/old.demo", reason)
+        self.assertIn("second.demo", reason)
+        self.assertNotIn("dirty.demo", reason)
+        cmd = next(line for line in reason.splitlines() if line.endswith(" begin"))
+        digest = subprocess.check_output([BASH, "-c", cmd], cwd=self.repo, env=self.env, text=True).strip()
+        self.assertIn(digest, reason)
+        self.assertIn("isn't sealed yet", self.hook("gate")["systemMessage"])
+
+    def test_worktrees_only_the_unsealed_one_blocks_even_for_the_same_hash(self):
+        self.hook("baseline", event="SessionStart")
+        first, second = self.linked("one"), self.linked("two")
+        for root in (first, second):
+            self.assertEqual(self.guard(root / "a.demo"), {})
+            (root / "a.demo").write_text("same\n")
+        both = self.hook("gate")
+        self.assertEqual(both.get("decision"), "block")
+        for root in (first, second):
+            self.assertIn(str(root), both["reason"])
+        home, self.repo = self.repo, first
+        self.seal([])
+        self.repo = home
+        reason = self.hook("gate")["reason"]
+        self.assertNotIn(str(first), reason)
+        self.assertIn(str(second), reason)
+        self.assertIn("UNSCANNED", self.hook("gate")["systemMessage"])
+
+    def test_worktree_in_another_repo_at_subagent_stop(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.tmp / "extra"
+        self.git("init", "-q", str(other))
+        path = other / "file.demo"
+        path.write_text("fine\n")
+        self.assertEqual(self.guard(path, "MultiEdit"), {})
+        path.write_text("new\n")
+        env = dict(self.env, ORCHID_GATED_AGENTS="builder")
+        self.assertEqual(self.hook("gate", event="SubagentStop", env=env, agent_type="scanner"), {})
+        out = self.hook("gate", event="SubagentStop", env=env, agent_type="builder")
+        self.assertEqual(out.get("decision"), "block")
+        self.assertIn(str(other), out["reason"])
+        self.assertNotIn("systemMessage", out)
+
+    def test_worktree_gone_or_no_longer_a_repo_does_not_hide_the_cwd(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        self.assertEqual(self.guard(other / "a.demo"), {})
+        (other / "a.demo").write_text("new\n")
+        self.assertEqual(self.hook("gate").get("decision"), "block")
+        self.git("worktree", "remove", "--force", str(other))
+        self.assertNotIn("decision", self.hook("gate"))
+        other.mkdir()
+        self.put("local.demo", "local\n")
+        out = self.hook("gate")
+        self.assertIn("local.demo", out["reason"])
+        self.assertNotIn(str(other), out["reason"])
+
+    def test_worktree_cwd_only_keeps_the_session_start_baseline(self):
+        self.put("existing.demo", "dirty\n")
+        self.hook("baseline", event="SessionStart")
+        self.put("local.demo", "before the tool\n")
+        self.assertEqual(self.guard(self.repo / "new.demo"), {})
+        self.put("new.demo", "new\n")
+        reason = self.hook("gate")["reason"]
+        self.assertIn("local.demo", reason)
+        self.assertIn("new.demo", reason)
+        self.assertNotIn("existing.demo", reason)
+        self.seal([])
+        self.assertEqual(self.hook("gate"), {})
+
+    def test_worktree_without_session_start_records_a_baseline_before_the_first_write(self):
+        self.put("existing.demo", "dirty\n")
+        self.assertEqual(self.guard(self.repo / "new.demo"), {})
+        self.put("new.demo", "new\n")
+        self.assertEqual(self.scan("list").stdout, "new.demo\n")
+
+    def test_worktree_bad_registry_does_not_hide_local_changes(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        self.assertEqual(self.guard(other / "a.demo"), {})
+        registry = self.repo / ".git" / "orchid-convention" / "worktrees.json"
+        self.assertTrue(registry.is_file())
+        registry.write_text('{"s1": {"roots": [null, 7, "relative", "/bad\\u0000path"]}}')
+        self.put("local.demo", "new\n")
+        self.assertIn("local.demo", self.hook("gate")["reason"])
+
     def test_change_set_respects_baseline_and_coverage(self):
         self.put("src/dirty.demo", "pre-existing\n")
         self.hook("baseline", event="SessionStart")

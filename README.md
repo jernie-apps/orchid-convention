@@ -13,7 +13,7 @@ A change meets three layers in order.
 
 1. **Guard** (before a write): rules that can be decided from the new text alone are checked before the file changes. Every broken rule is reported in one denial. After two denials for the same rule on the same file, the third attempt asks the human instead. Non-overridable rules (secrets, personal data in logs) keep denying and never escalate.
 2. **Lint** (after a write): the pack's own linter runs over the whole file. If the linter is not installed, the session is told once that lint did not run. That is never reported as a pass.
-3. **Gate** (before the turn ends): rules that need the whole file or the whole repo are checked by a read-only scan, and the turn cannot end until the current change set has been scanned and sealed. A change set that stays unscanned is blocked twice, then let through with a recorded warning.
+3. **Gate** (before the turn ends): rules that need the whole file or the whole repo are checked by a read-only scan, and the turn cannot end until the current change set has been scanned and sealed. The gate checks the current checkout and each other worktree or repository touched by a write tool. It misses a separate checkout edited only through shell commands. Each change set that stays unscanned is blocked twice, then let through with a recorded warning.
 
 A repo can switch off an overridable rule in writing at `.orchid/conventions/<stack>.md`. Security rules cannot be switched off there.
 

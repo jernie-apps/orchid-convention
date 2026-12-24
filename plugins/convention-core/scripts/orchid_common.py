@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fcntl
 import functools
+import hashlib
 import json
 import os
 import re
@@ -142,13 +143,14 @@ def _seek(lines, wanted, at, last=False):
 
 
 class Event:
-    def __init__(self, host, name, session, cwd, tool, writes):
+    def __init__(self, host, name, session, cwd, tool, writes, paths):
         self.host = host
         self.name = name
         self.session = session
         self.cwd = cwd
         self.tool = tool
         self.writes = writes
+        self.paths = paths  # Includes the source of a move and files a patch deletes.
 
 
 def _strings(value):
@@ -209,14 +211,18 @@ def parse_apply_patch(patch: str):
     return out
 
 
+def session_id(payload):
+    return str(payload.get("session_id") or payload.get("conversation_id")
+               or payload.get("thread_id") or "no-session")
+
+
 def normalize(payload: dict) -> Event:
     tool = str(payload.get("tool_name") or "")
     ti = payload.get("tool_input") or {}
     if not isinstance(ti, dict):
         ti = {"input": ti}
     cwd = str(payload.get("cwd") or os.getcwd())
-    session = str(payload.get("session_id") or payload.get("conversation_id")
-                  or payload.get("thread_id") or "no-session")
+    session = session_id(payload)
     name = str(payload.get("hook_event_name") or "")
     writes = []
     patches = [m.group(0) for s in _strings(ti) for m in PATCH_RE.finditer(s)]
@@ -251,7 +257,7 @@ def normalize(payload: dict) -> Event:
                             for p in (w.path, w.source))
         w.previous = previous.get(w.source)
         previous[w.source] = previous[w.path] = w
-    return Event(host, name, session, cwd, tool, [w for w in writes if not w.deleted])
+    return Event(host, name, session, cwd, tool, [w for w in writes if not w.deleted], list(previous))
 
 
 def repo_root(path: str) -> str:
@@ -451,6 +457,8 @@ class State:
         env = os.environ.get("ORCHID_STATE_DIR")
         if env:
             self.dir = Path(env)
+            if root:
+                self.dir /= hashlib.sha256(os.fsencode(root)).hexdigest()
         elif root:
             try:
                 out = subprocess.run(["git", "-C", root, "rev-parse", "--absolute-git-dir"],

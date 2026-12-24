@@ -31,6 +31,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 import time
 
@@ -94,8 +96,8 @@ def record_exit(repo, session, digest, why, files):
         pass
 
 
-def instructions(session, digest, files) -> str:
-    cmd = f"python3 \"{SCAN_SCRIPT}\" --session {session}"
+def instructions(root, session, digest, files) -> str:
+    cmd = f"cd {shlex.quote(root)} && python3 {shlex.quote(SCAN_SCRIPT)} --session {shlex.quote(session)}"
     shown = "\n".join("  " + f for f in files[:20]) + ("\n  ..." if len(files) > 20 else "")
     return (f"The convention scan has not sealed this change set (hash {digest}, {len(files)} file(s)):\n{shown}\n\n"
             f"First run this yourself, from the repository. It makes the gate wait for the scan:\n  {cmd} begin\n\n"
@@ -119,7 +121,7 @@ def same_work(repo, source) -> bool:
 
 
 def gate(payload) -> dict:
-    session = str(payload.get("session_id") or "no-session")
+    session = oc.session_id(payload)
     if payload.get("hook_event_name") == "SubagentStop" and not subagent_gated(payload):
         return {}
     try:
@@ -134,6 +136,36 @@ def gate(payload) -> dict:
             return {"systemMessage": "Orchid convention gate did not run: no writable state in the git dir, "
                                      "so scans cannot be sealed. This turn ends unscanned."}
         return {}
+    roots = scan.worktrees(repo.state.read("worktrees.json"), session) - {repo.root}
+    reasons, notes = [], []
+    for root in [repo.root] + sorted(roots):
+        try:
+            if root == repo.root:
+                current = repo
+            else:
+                if not os.path.isdir(root):
+                    continue
+                current = scan.Repo(root, session)
+                if current.root != root or not current.state.available or current.baseline is None:
+                    continue
+            result = check_repo(current, session)
+        except (OSError, ValueError, TypeError, AttributeError, scan.ScanError, subprocess.SubprocessError):
+            if repo.state.once(session, "gate-worktree-unreadable"):
+                notes.append(f"Orchid convention gate could not check {root}. Its changes may be unscanned.")
+            continue
+        if result.get("decision") == "block":
+            reasons.append(f"Worktree {root}\n" + result["reason"])
+        if result.get("systemMessage"):
+            notes.append((f"{root}: " if roots else "") + result["systemMessage"])
+    out = {}
+    if reasons:
+        out.update(decision="block", reason="\n\n".join(reasons))
+    if notes:
+        out["systemMessage"] = "\n".join(notes)
+    return out
+
+
+def check_repo(repo, session):
     messages = list(repo.problems) + degraded_notes(repo, session)
     try:
         entries, warnings = repo.changed()
@@ -166,7 +198,7 @@ def gate(payload) -> dict:
                     if scan.valid_mark(current, digest):
                         # Release this expired mark only after counting the block.
                         repo.state.update("scanning.json", lambda d: d.pop(key) if d.get(key) == current else None)
-                    out = {"decision": "block", "reason": instructions(session, digest, files)}
+                    out = {"decision": "block", "reason": instructions(repo.root, session, digest, files)}
         elif seal.get("verdict") == "violations":
             bad = [f for f in seal.get("findings", []) if f.get("bucket") == "violation"]
             listing = "\n".join(f"- {f.get('rule')} {f.get('file')}:{f.get('line', '?')} {f.get('evidence', '')}".rstrip()
@@ -199,7 +231,7 @@ def main(argv) -> int:
         if not isinstance(payload, dict):
             raise ValueError("payload is not an object")
         if layer == "baseline":
-            session = str(payload.get("session_id") or "no-session")
+            session = oc.session_id(payload)
             try:
                 repo = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
                 if not same_work(repo, payload.get("source")):

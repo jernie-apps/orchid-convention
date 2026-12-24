@@ -149,6 +149,56 @@ def dirty_paths(root: str, base: str) -> dict:
     return {rel: out[rel] and os.path.isfile(os.path.join(root, rel)) for rel in sorted(out)}
 
 
+def baseline_path(state, session):
+    return state.dir / "baselines" / f"{_safe(session)}.json"
+
+
+def worktrees(data, session):
+    entry = data.get(session)
+    roots = entry.get("roots") if isinstance(entry, dict) else None
+    if not isinstance(roots, list):
+        return set()
+    return {r for r in roots if isinstance(r, str) and os.path.isabs(r) and "\0" not in r}
+
+
+def remember(cwd, session, states):
+    """Capture the first write in each checkout before the host can change it."""
+    roots = set(states) - {""}
+    if not roots:
+        return
+    cwd = os.path.realpath(cwd)
+    home = cwd if cwd in roots else oc.repo_root(cwd)
+    state = states.get(home) or oc.State(home)
+    others = roots - {home}
+
+    def known(root):
+        return states[root].available and baseline_path(states[root], session).is_file()
+
+    if all(map(known, roots)) and (not others or others <= worktrees(state.read("worktrees.json"), session)):
+        return
+
+    def add(data):
+        # Two tools can reach a new checkout at once. Only the first takes its baseline.
+        remembered = worktrees(data, session)
+        ok = True
+        for root in roots:
+            try:
+                if not states[root].available:
+                    ok = False
+                    continue
+                if not known(root):
+                    Repo(root, session).record_baseline()
+                if root != home:
+                    remembered.add(root)
+            except (OSError, ValueError, ScanError, subprocess.SubprocessError):
+                ok = False
+        data[session] = {"roots": sorted(remembered), "t": int(time.time())}
+        oc._prune(data)
+        return ok
+    if not state.update("worktrees.json", add) and state.once(session, "worktree-baseline"):
+        raise ScanError("could not save every worktree for this session")
+
+
 class Repo:
     def __init__(self, cwd: str, session: str = ""):
         self.root = oc.repo_root(os.path.realpath(cwd))
@@ -171,7 +221,9 @@ class Repo:
         if not self.state.available or not self.session:
             return None
         try:
-            return json.loads((self.state.dir / "baselines" / f"{_safe(self.session)}.json").read_text())
+            data = json.loads(baseline_path(self.state, self.session).read_text())
+            if isinstance(data, dict) and isinstance(data.get("head"), str) and isinstance(data.get("dirty"), dict):
+                return data
         except (OSError, ValueError):
             return None
 
@@ -184,7 +236,7 @@ class Repo:
         if self.state.available:
             d = self.state.dir / "baselines"
             d.mkdir(exist_ok=True)
-            (d / f"{_safe(self.session)}.json").write_text(json.dumps(data))
+            baseline_path(self.state, self.session).write_text(json.dumps(data))
             old = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime)[:-32]
             for p in old:
                 p.unlink()
