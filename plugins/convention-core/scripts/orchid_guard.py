@@ -42,7 +42,8 @@ STRIKES = "guard-strikes.json"
 
 def grep_lines(pattern: str, text: str, icase: bool):
     args = ["grep", "-a", "-n", "-E"] + (["-i"] if icase else []) + ["--", pattern]
-    proc = subprocess.run(args, input=text, capture_output=True, text=True, timeout=5)
+    proc = subprocess.run(args, input=text, capture_output=True,
+                          encoding="utf-8", errors="surrogateescape", timeout=5)
     if proc.returncode == 1:
         return set()
     if proc.returncode != 0:
@@ -71,7 +72,7 @@ def new_hits(rule, before: str, after: str, rel_before: str):
     Counted, so that a second copy of an old violation is new.
     """
     hits = rule_hits(rule, after)
-    if not hits or not applies(rule, rel_before):
+    if not hits or not rel_before or not applies(rule, rel_before):
         return hits
     lines = before.split("\n")
     old = collections.Counter(lines[n - 1].strip() for n in rule_hits(rule, before))
@@ -93,6 +94,8 @@ def evaluate(pack, rel: str, write, overrides: dict, legacy_from: str = ""):
     """
     findings, notes = [], []
     rewritten = write.rewritten() if legacy_from else None
+    if legacy_from and not pack.covers(legacy_from):
+        legacy_from = ""
     for rule in pack.guard_rules():
         rid = rule.get("id", "?")
         try:

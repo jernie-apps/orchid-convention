@@ -166,7 +166,7 @@ report: standing
 reason: The orders module moves to stores one screen at a time, until the end of March.
 ```
 
-The guard then compares the whole file before and after the write, and denies only a violation that the file did not have yet. A line that the write keeps, moves inside the file or indents again is old, if it broke the same rule before. A second copy of it is new, and so is a line whose text changes. When the guard can't tell what the file will be, for example because an edit doesn't match it, it checks the new text as if there were no block.
+The guard then compares the whole file before and after the write, and denies only a violation that the file did not have yet. A line that the write keeps, moves inside the file or indents again is old, if it broke the same rule before. A second copy of it is new, and so is a line whose text changes or moves from a path the pack excludes. The guard applies each step of a Codex patch in order, including moves and deletes. When the guard can't tell what the file will be, for example because an edit doesn't match it, it checks the new text as if there were no block.
 
 For the scan: without this block, touching a file makes every old violation in it a `violation`, and the gate blocks until all of them are fixed. With it, a violation that was there at the session baseline is `standing`, also after its line moved to another place or file. New violations still block, and so does an old line that breaks a rule only because it moved. Non-overridable rules ignore the setting. The block needs a `reason`. Remove it when the old code is gone.
 

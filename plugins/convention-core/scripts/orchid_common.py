@@ -12,6 +12,7 @@ pack.json; its stack id decides which files it governs.
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import os
 import re
@@ -45,13 +46,23 @@ class Write:
         self.starts = set(starts)
         self.edits = list(edits)
         self.source = source or path
+        self.previous = None
+        self.deleted = False
 
+    @functools.lru_cache(maxsize=32)
     def rewritten(self):
         """The whole file before and after this write, or None when that can't be told."""
         before = ""
-        if os.path.isfile(self.source):
+        if self.previous is not None:
+            # A delete or move left the source path empty.
+            if not self.previous.deleted and self.previous.path == self.source:
+                prior = self.previous.rewritten()
+                if prior is None:
+                    return None
+                before = prior[1]
+        elif os.path.isfile(self.source):
             try:
-                before = Path(self.source).read_text(encoding="utf-8", errors="replace")
+                before = Path(self.source).read_bytes().decode("utf-8", "surrogateescape")
             except OSError:
                 return None
         elif os.path.lexists(self.source):
@@ -72,9 +83,10 @@ def _edited(text: str, edits):
 
 def _patched(text: str, hunks):
     """The text after a patch, with each hunk where Codex puts it."""
-    lines, end = text.split("\n"), []
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.replace("\r\n", "\n").split("\n")
     if lines[-1] == "":
-        end = [lines.pop()]
+        lines.pop()
     at, changes = 0, []
     for section, old, new, last in hunks:
         if section:
@@ -104,7 +116,7 @@ def _patched(text: str, hunks):
         at = found + len(old)
     for found, count, new in reversed(sorted(changes, key=lambda change: change[0])):
         lines[found:found + count] = new
-    return "\n".join(lines + end)
+    return newline.join(lines + [""])
 
 
 _PLAIN = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"),
@@ -151,16 +163,27 @@ def _strings(value):
 
 
 def parse_apply_patch(patch: str):
-    """Return a Write for each file an apply_patch body adds or updates."""
+    """Keep deletes too, so later writes see an empty path."""
     out, w, added, gap = [], None, [], False
     for line in patch.split("\n"):
+        if w and line.startswith("+"):
+            if gap:
+                w.starts.add(len(added) + 1)
+            gap = False
+            added.append(line[1:])
+            if not w.whole:
+                if not w.edits:
+                    w.edits.append(["", [], [], False])
+                w.edits[-1][2].append(added[-1])
+            continue
         m = re.match(r"^\*\*\* (Add|Update|Delete) File: (.+)$", line)
         if m:
             kind, target = m.group(1), m.group(2).strip()
-            w, added, gap = None, [], False
-            if kind != "Delete":
-                w = Write(target, "", kind == "Add")
-                out.append(w)
+            if added:
+                w.text = "\n".join(added) + "\n"
+            w, added, gap = Write(target, "", kind == "Add"), [], False
+            w.deleted = kind == "Delete"
+            out.append(w)
             continue
         if w is None:
             continue
@@ -173,14 +196,7 @@ def parse_apply_patch(patch: str):
         if line == "*** End of File":
             w.edits[-1][3] = True
         _, old, new, _ = w.edits[-1]
-        if line.startswith("+") and not line.startswith("+++"):
-            added.append(line[1:])
-            new.append(line[1:])
-            if gap:
-                w.starts.add(len(added))
-            gap = False
-            w.text = "\n".join(added) + "\n"
-        elif line.startswith("-"):
+        if line.startswith("-"):
             old.append(line[1:])
         elif not line.startswith(("@@", "***")):
             new.append(len(old))
@@ -188,6 +204,8 @@ def parse_apply_patch(patch: str):
             gap = True
         else:
             gap = True
+    if added:
+        w.text = "\n".join(added) + "\n"
     return out
 
 
@@ -227,10 +245,13 @@ def normalize(payload: dict) -> Event:
                 writes.append(Write(fp, "\n".join(parts), False, starts, edits))
             else:
                 writes.append(Write(fp, "", False))
+    previous = {}
     for w in writes:
         w.path, w.source = (os.path.realpath(p if os.path.isabs(p) else os.path.join(cwd, p))
                             for p in (w.path, w.source))
-    return Event(host, name, session, cwd, tool, writes)
+        w.previous = previous.get(w.source)
+        previous[w.source] = previous[w.path] = w
+    return Event(host, name, session, cwd, tool, [w for w in writes if not w.deleted])
 
 
 def repo_root(path: str) -> str:
