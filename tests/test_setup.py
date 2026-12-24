@@ -111,6 +111,9 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(self.setup_cmd("override", "swift-naming-001", "  ").returncode, 1)
         self.assertEqual(self.setup_cmd("override", "swift-naming-999", "x").returncode, 1)
 
+    def test_health_command_reports_repo_lint(self):
+        self.assertIn("repo_lint", (CORE / "commands" / "convention-health.md").read_text())
+
     def test_health_reports_overrides_strikes_and_refusals(self):
         self.ok("override", "swift-naming-001", "Generated SDK names")
         conv = self.repo / ".orchid/conventions/swift.md"
