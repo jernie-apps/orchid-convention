@@ -729,6 +729,15 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.slow_seal("diff", meanwhile=newer).returncode, 2)
         self.assertEqual(self.scanning(), {})
 
+    def test_a_failed_seal_before_any_session_ends_the_scan_it_was_for(self):
+        self.put("src/a.demo", "x\n")
+        subprocess.run([sys.executable, str(SCAN), "begin"], cwd=self.repo, env=self.env, check=True, capture_output=True)
+        self.assertEqual(self.scanning()["session"], "")
+        folder = str(self.repo / ".git" / "orchid-convention" / "baselines")
+        newer = f"os.makedirs({folder!r}, exist_ok=True); open({folder + '/s2.json'!r}, 'w').write('{{}}')"
+        self.assertEqual(self.slow_seal("diff", meanwhile=newer).returncode, 2)
+        self.assertEqual(self.scanning(), {})
+
     def test_legacy_needs_a_reason(self):
         self.legacy("## legacy\nreport: standing\n")
         self.commit_then_start(a="let Foo = 1\n")
