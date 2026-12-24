@@ -86,16 +86,17 @@ def new_hits(rule, before: str, after: str, rel_before: str):
     return new
 
 
-def evaluate(pack, rel: str, write, overrides: dict, legacy_from: str = ""):
+def evaluate(pack, rel: str, write, overrides: dict, rel_before: str = "", legacy: bool = False):
     """Return (findings, notes) for one pack over one file's new text.
 
-    legacy_from is set in a repo that reports old violations as standing: the
-    path of the file before this write. Then the whole file is compared.
+    rel_before is the path of the file before this write. legacy is set in a
+    repo that reports old violations as standing: then the whole file is compared.
     """
     findings, notes = [], []
-    rewritten = write.rewritten() if legacy_from else None
-    if legacy_from and not pack.covers(legacy_from):
-        legacy_from = ""
+    moved = rel_before != rel
+    rewritten = write.rewritten() if legacy or moved else None
+    if not pack.covers(rel_before):
+        rel_before = ""
     for rule in pack.guard_rules():
         rid = rule.get("id", "?")
         try:
@@ -106,8 +107,10 @@ def evaluate(pack, rel: str, write, overrides: dict, legacy_from: str = ""):
                 raise KeyError("overridable")
             if rid in overrides and overridable:
                 continue
-            if rewritten and overridable:
-                hits = new_hits(rule, *rewritten, legacy_from)
+            # The whole file is new to a rule that did not apply where it was before.
+            whole = bool(rewritten and (legacy and overridable or moved and not (rel_before and applies(rule, rel_before))))
+            if whole:
+                hits = new_hits(rule, *rewritten, rel_before)
             else:
                 hits = rule_hits(rule, write.text, write.starts)
         except KeyError as e:
@@ -126,7 +129,7 @@ def evaluate(pack, rel: str, write, overrides: dict, legacy_from: str = ""):
             "overridable": overridable,
             "message": rule.get("message", ""),
             "lines": sorted(hits),
-            "whole": write.whole or bool(rewritten and overridable),
+            "whole": write.whole or whole,
             "override_refused": refused,
         })
     return findings, notes
@@ -188,8 +191,8 @@ def decide(event, host):
         file_blocks = []
         for pack in covering:
             try:
-                legacy_from = oc.rel_to(w.source, root) if oc.repo_legacy(root, pack.stack) else ""
-                found, n = evaluate(pack, rel, w, oc.repo_overrides(root, pack.stack), legacy_from)
+                found, n = evaluate(pack, rel, w, oc.repo_overrides(root, pack.stack), oc.rel_to(w.source, root),
+                                    bool(oc.repo_legacy(root, pack.stack)))
             except (OSError, ValueError) as e:
                 notes.append(f"{pack.stack}: guard.json unreadable ({e}); no {pack.stack} rule was checked")
                 continue

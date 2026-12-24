@@ -162,6 +162,8 @@ class LintTest(unittest.TestCase):
                      "## lint\nrun: repo\nMigration notes\n---\nreason: unrelated",
                      "## lint\nrun: repo\n  Migration notes\n  ===  \nreason: unrelated",
                      "```markdown\n## lint\nrun: repo\nreason: example\n```",
+                     "- ```markdown\n  ## lint\n  run: repo\n  reason: example\n  ```",
+                     "10. text\n1. - ~~~\n     ~~~~x\n  ## lint\n  run: repo\n  reason: example\n     ~~~",
                      "## lint\nrun: repo\n  ~~~~\n~~~\nreason: example\n~~~~"):
             with self.subTest(text=text):
                 self.repo_lints(text)

@@ -405,6 +405,26 @@ class LegacyTest(GuardHarness):
                              "tool_input": {"input": patch}})
         self.assertEqual(self.decision(out), "deny")
 
+    def test_a_patch_inside_the_text_of_a_write_is_only_text(self):
+        for newline in ("\n", "\r\n"):
+            example = newline.join(["let x = Foo()", 'let doc = """', "*** Begin Patch", "*** Add File: doc.txt", "+x",
+                                    "*** End Patch", '"""', ""])
+            with self.subTest(newline=newline):
+                self.assertEqual(self.decision(self.write("a.demo", example)), "deny")
+                self.assertEqual(self.decision(self.write("a.demo", example, tool="Edit")), "deny")
+                self.assertEqual(self.decision(self.write("a.demo", [example], tool="MultiEdit")), "deny")
+
+    def test_a_secret_that_moves_to_where_the_rule_applies_is_denied(self):
+        move = "*** Update File: src/Mock/a.demo\n*** Move to: src/a.demo\n@@\n secret = \"x\"\n+// moved\n"
+        self.put("src/Mock/a.demo", 'secret = "x"\n')
+        for settings in ("", "## legacy\nreport: standing\nreason: migration\n"):
+            with self.subTest(settings=settings):
+                self.put(".orchid/conventions/demo.md", settings)
+                out = self.send_patch(move)
+                self.assertEqual(self.decision(out), "deny")
+                self.assertIn("demo-security-001 (line 1)", self.reason(out))
+        self.assertEqual(self.send_patch(move.replace("to: src/a", "to: src/Mock/b"), session="s2"), {})
+
     def test_many_small_hunks_fit_the_hook_timeout(self):
         # About 540 KB: 60,000 one-line replacements, the last of which adds a violation.
         self.put("src/a.demo", "a\n" * 60000)
