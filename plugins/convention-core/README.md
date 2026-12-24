@@ -61,7 +61,7 @@ let apiKey = "sk_live_123"
 
 ## Hooks
 
-Both layers go through one entry point, `scripts/hook.sh <guard|lint>`, registered in [`hooks/hooks.json`](hooks/hooks.json) for `Edit|Write|MultiEdit`. The scripts accept a Claude Code payload (`Write` content, `Edit` new text, `MultiEdit` edits) or a Codex payload (an `apply_patch` body anywhere in `tool_input`, one file or many), and map both onto the same checks. Output is rendered for the host named by `--host` (default `claude`). For Codex, [`codex/hooks.json`](codex/hooks.json) is a `.codex/hooks.json` template calling the same layers with `--host codex`. A blocking result becomes the reason on stderr with exit status 2, and information becomes a `systemMessage`. There is no `ask`: the third attempt becomes a denial that tells the agent to hand the decision to the user. These Codex output conventions are assumptions, listed in [`codex/README.md`](codex/README.md), and are not verified against a live Codex.
+Both layers go through one entry point, `scripts/hook.sh <guard|lint>`, registered in [`hooks/hooks.json`](hooks/hooks.json) for `Edit|Write|MultiEdit`. The scripts accept a Claude Code payload (`Write` content, `Edit` new text, `MultiEdit` edits) or a Codex payload (an `apply_patch` body anywhere in `tool_input`, one file or many), and map both onto the same checks. Output is rendered for the host named by `--host` (default `claude`). For Codex, [`codex/hooks.json`](codex/hooks.json) is a `.codex/hooks.json` template calling the same layers with `--host codex`. A blocking result becomes the reason on stderr with exit status 2, and information becomes a `systemMessage`. There is no `ask`: the third attempt becomes a denial that tells the agent to hand the decision to the user. [`codex/README.md`](codex/README.md) says what of this was checked in a live Codex.
 
 Packs are discovered, not configured: `ORCHID_PACKS` (a path list) if set, otherwise sibling `convention-*` directories of this plugin (a checkout), otherwise the plugin cache layout `<marketplace>/<plugin>/<version>/`, newest version first. A file belongs to every pack whose `files` globs match its repo-relative path and whose `exclude` globs do not.
 
@@ -91,10 +91,12 @@ At session start, `hook.sh baseline` records `HEAD` and the files already dirty.
 | sealed `clean` | passes silently |
 | sealed `standing` (a rule broken in code this change did not write) | passes, says so once |
 | sealed `violations` | blocks with the list |
-| unsealed, scan in progress for this hash | passes silently |
-| unsealed | blocks with the exact scan commands |
+| unsealed, scan in progress for this hash, for at most 20 minutes | passes, says once that it isn't sealed yet |
+| unsealed | blocks with the exact scan commands. The agent runs `begin` itself, so the gate also waits for a scanner in the background |
 
-A block repeats at most twice per change-set hash. On the third stop the turn ends, the human is told once that the change leaves unscanned (or with violations), and the exit is appended to `exits.jsonl` in state. Degraded-capability notes, such as a missing linter, are surfaced once per session at stop. A missing baseline is reported, not silently treated as "no changes".
+Each session and hash has its own 20-minute scan window. Repeating `begin` cannot extend it, and neither can a refused `seal`: it ends only a scan still in its window. After expiry, only a new gate block allows another window.
+
+A block repeats at most twice per change-set hash, counted apart for a missing scan and for violations. On the third stop the turn ends, the human is told once that the change leaves unscanned (or with violations), and the exit is appended to `exits.jsonl` in state. Degraded-capability notes, such as a missing linter, are surfaced once per session at stop. A missing baseline is reported, not silently treated as "no changes".
 
 Subagents are gated only when their type matches the `gated_agents` plugin option (a regular expression; `*` for all). The scanner itself is never gated.
 
@@ -184,4 +186,4 @@ The sweep compares with the baseline itself. For a judged finding, the scanner c
 
 ## Status
 
-Schema, validator, guard engine, lint dispatcher, fixture runner, scan gate, scanner, Codex adapter, and setup, override and health. The hook contract is exercised with simulated payloads only; no live Claude Code or Codex session has run these hooks.
+Schema, validator, guard engine, lint dispatcher, fixture runner, scan gate, scanner, Codex adapter, and setup, override and health. The tests exercise the hook contract with simulated payloads. On 2026-12-24 every layer except `lint` was also checked in live sessions of Claude Code 2.1.352, and in Codex 0.166 as [`codex/README.md`](codex/README.md) describes.

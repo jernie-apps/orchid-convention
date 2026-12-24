@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -89,9 +90,9 @@ class GateTest(unittest.TestCase):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
 
-    def hook(self, layer, event="Stop", session="s1", env=None, **extra):
+    def hook(self, layer, event="Stop", session="s1", env=None, hook=HOOK, **extra):
         payload = dict({"session_id": session, "cwd": str(self.repo), "hook_event_name": event}, **extra)
-        proc = subprocess.run([BASH, str(HOOK), layer], input=json.dumps(payload), capture_output=True,
+        proc = subprocess.run([BASH, str(hook), layer], input=json.dumps(payload), capture_output=True,
                               text=True, env=env or self.env, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout) if proc.stdout.strip() else {}
@@ -150,11 +151,129 @@ class GateTest(unittest.TestCase):
         self.assertIn('"why": "unscanned"', exits)
         self.assertEqual(self.hook("gate"), {})
 
-    def test_scan_in_progress_is_silent(self):
+    def test_blocks_for_a_missing_scan_do_not_use_up_those_for_violations(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.hook("gate")
+        self.hook("gate")
+        self.seal([])
+        self.assertEqual(self.hook("gate")["decision"], "block")
+        self.assertEqual(self.hook("gate")["decision"], "block")
+        self.assertIn("1 sealed convention violation", self.hook("gate")["systemMessage"])
+
+    def test_the_gate_asks_to_begin_before_a_scanner_that_runs_in_the_background(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        plugin = self.tmp / "plugin with spaces"
+        shutil.copytree(SCRIPTS.parent, plugin)
+        reason = self.hook("gate", hook=plugin / "scripts" / HOOK.name)["reason"]
+        self.assertLess(reason.index(" begin\n"), reason.index("scanner agent"))
+        skill = plugin / "skills" / "convention-detect" / "SKILL.md"
+        self.assertIn(str(skill), reason)
+        self.assertTrue(skill.is_file())
+
+    def test_a_scan_in_progress_does_not_block_and_is_said_once(self):
         self.hook("baseline", event="SessionStart")
         self.put("src/a.demo", "x\n")
         self.scan("begin")
+        out = self.hook("gate")
+        self.assertNotIn("decision", out)
+        self.assertIn("isn't sealed yet", out["systemMessage"])
         self.assertEqual(self.hook("gate"), {})
+
+    def set_mark(self, key, mark):
+        path = self.repo / ".git" / "orchid-convention" / "scanning.json"
+        marks = json.loads(path.read_text())
+        marks[key] = mark
+        path.write_text(json.dumps(marks))
+
+    def test_begin_after_expiry_needs_a_new_gate_block(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        for expected in ("block", "block", None):
+            key = "s1:" + self.scan("begin").stdout.strip()
+            self.assertNotIn("decision", self.hook("gate"))
+            self.set_mark(key, dict(self.scanning()[key], time=int(time.time()) - 1201))
+            self.scan("begin")
+            out = self.hook("gate")
+            self.assertEqual(out.get("decision"), expected)
+        self.assertIn("UNSCANNED", out["systemMessage"])
+        self.assertTrue((self.repo / ".git" / "orchid-convention" / "exits.jsonl").is_file())
+
+    def reject(self, digest):
+        """A seal of this hash that validation refuses."""
+        bad = self.tmp / "bad.json"
+        bad.write_text(json.dumps({"hash": digest, "findings": [{"bucket": "nonsense"}]}))
+        out = self.scan("seal", "--findings", str(bad), check=False)
+        self.assertIn("bucket must be one of", out.stderr)
+
+    def test_a_rejected_seal_after_expiry_does_not_open_a_new_window(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        for expected in ("block", "block", None):
+            digest = self.scan("begin").stdout.strip()
+            key = "s1:" + digest
+            self.assertNotIn("decision", self.hook("gate"))
+            self.set_mark(key, dict(self.scanning()[key], time=int(time.time()) - 1201))
+            self.reject(digest)
+            self.assertIn(key, self.scanning())
+            self.scan("begin")
+            out = self.hook("gate")
+            self.assertEqual(out.get("decision"), expected)
+        self.assertIn("UNSCANNED", out["systemMessage"])
+
+    def test_a_rejected_seal_ends_a_scan_in_progress(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        self.reject(self.scan("begin").stdout.strip())
+        self.assertEqual(self.scanning(), {})
+
+    def test_scans_survive_other_sessions_starting_and_sealing(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/one.demo", "one\n")
+        self.hook("baseline", event="SessionStart", session="s2")
+        self.put("src/two.demo", "two\n")
+        first = self.scan("begin").stdout
+        second = self.scan("begin", session="s2").stdout
+        self.assertNotEqual(first, second)
+        self.assertNotIn("decision", self.hook("gate"))
+        self.seal([], session="s2")
+        self.assertEqual(self.hook("gate"), {})
+
+    def test_scans_survive_other_hashes_in_one_session(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "one\n")
+        self.scan("begin")
+        self.put("src/a.demo", "two\n")
+        self.seal([])
+        self.put("src/a.demo", "one\n")
+        self.assertNotIn("decision", self.hook("gate"))
+
+    def test_invalid_scan_marks_do_not_delay_the_gate_or_prevent_a_new_scan(self):
+        self.hook("baseline", event="SessionStart")
+        for i, value in enumerate((int(time.time()) + 3600, None, "today", [], False)):
+            with self.subTest(value=value):
+                self.put("src/a.demo", f"change {i}\n")
+                key = "s1:" + self.scan("begin").stdout.strip()
+                self.set_mark(key, dict(self.scanning()[key], time=value) if value is not False else [])
+                self.assertEqual(self.hook("gate").get("decision"), "block")
+                self.scan("begin")
+                self.assertIn("isn't sealed yet", self.hook("gate")["systemMessage"])
+
+    def test_beginning_again_does_not_keep_the_gate_waiting(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        for stop in ("block", "block", None):
+            key = "s1:" + self.scan("begin").stdout.strip()
+            for minutes in (19, 21):
+                self.set_mark(key, dict(self.scanning()[key], time=int(time.time()) - minutes * 60))
+                if minutes == 19:
+                    self.scan("begin")
+                    self.assertNotIn("decision", self.hook("gate"))
+                    self.assertLess(self.scanning()[key]["time"], time.time() - 18 * 60)
+            out = self.hook("gate")
+            self.assertEqual(out.get("decision"), stop)
+        self.assertIn("UNSCANNED", out["systemMessage"])
 
     def test_clean_seal_passes(self):
         self.hook("baseline", event="SessionStart")
@@ -559,7 +678,7 @@ class GateTest(unittest.TestCase):
         self.hook("baseline", event="SessionStart")
         self.put("src/a.demo", "x\n")
         self.scan("begin")
-        self.assertEqual(self.hook("gate"), {})
+        self.assertNotIn("decision", self.hook("gate"))
         f = self.tmp / "old.json"
         for text in ('{"findings": []}', "not json"):
             self.scan("begin")
@@ -647,7 +766,7 @@ class GateTest(unittest.TestCase):
         f = self.tmp / "bad.json"
         f.write_text("not json")
         self.assertEqual(self.scan("seal", "--findings", str(f), check=False).returncode, 1)
-        self.assertEqual(self.hook("gate", session="s2"), {})
+        self.assertNotIn("decision", self.hook("gate", session="s2"))
 
     def test_seal_rejects_standing_under_the_old_capitals(self):
         self.commit_then_start(a="one\n")
@@ -732,7 +851,7 @@ class GateTest(unittest.TestCase):
     def test_a_failed_seal_before_any_session_ends_the_scan_it_was_for(self):
         self.put("src/a.demo", "x\n")
         subprocess.run([sys.executable, str(SCAN), "begin"], cwd=self.repo, env=self.env, check=True, capture_output=True)
-        self.assertEqual(self.scanning()["session"], "")
+        self.assertEqual([m["session"] for m in self.scanning().values()], [""])
         folder = str(self.repo / ".git" / "orchid-convention" / "baselines")
         newer = f"os.makedirs({folder!r}, exist_ok=True); open({folder + '/s2.json'!r}, 'w').write('{{}}')"
         self.assertEqual(self.slow_seal("diff", meanwhile=newer).returncode, 2)

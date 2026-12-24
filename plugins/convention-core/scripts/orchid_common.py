@@ -497,6 +497,16 @@ class State:
     def available(self) -> bool:
         return self.dir is not None
 
+    def read(self, name: str) -> dict:
+        if self.dir is not None:
+            try:
+                data = json.loads((self.dir / name).read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, ValueError):
+                pass
+        return {}
+
     def update(self, name: str, fn):
         """Read-modify-write one JSON file under an exclusive lock; returns fn's result."""
         if self.dir is None:
@@ -505,12 +515,7 @@ class State:
         try:
             with open(self.dir / (name + ".lock"), "a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(data, dict):
-                        data = {}
-                except (OSError, ValueError):
-                    data = {}
+                data = self.read(name)
                 result = fn(data)
                 tmp = path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
@@ -549,7 +554,11 @@ class State:
 
 def _prune(data: dict, keep: int = 32):
     if len(data) > keep:
-        for s in sorted(data, key=lambda k: data[k].get("t", 0) if isinstance(data[k], dict) else 0)[:-keep]:
+        def timestamp(key):
+            entry = data[key]
+            t = entry.get("t", entry.get("time")) if isinstance(entry, dict) else None
+            return t if isinstance(t, (int, float)) else 0
+        for s in sorted(data, key=timestamp)[:-keep]:
             del data[s]
 
 
@@ -573,7 +582,7 @@ def respond(host: str, event: str, out: dict) -> int:
 
     Every layer builds its result in Claude Code's hook output shape. For Claude
     that object is printed as is. For Codex it is translated under the
-    assumptions in docs (codex/README.md): a blocking result is the reason on
+    contract in codex/README.md: a blocking result is the reason on
     stderr with exit status 2, and anything informational is a systemMessage
     on stdout with exit status 0. There is no prompt: 'ask' becomes a denial
     that tells the agent to hand the decision to the user.
