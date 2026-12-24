@@ -148,12 +148,8 @@ def gate(payload) -> dict:
         files = [rel for rel, _ in entries]
         seal = repo.read_seal(digest)
         if seal is None:
-            current = {}
-            if repo.state.available:
-                try:
-                    current = json.loads((repo.state.dir / "scanning.json").read_text())
-                except (OSError, ValueError):
-                    current = {}
+            key = f"{session}:{digest}"
+            current = repo.state.read("scanning.json").get(key)
             if scan.in_progress(current, digest):
                 if repo.state.once(session, f"scanning:{digest}"):
                     messages.append(f"A scan of this change set ({digest}, {len(files)} file(s)) has started and isn't "
@@ -167,6 +163,9 @@ def gate(payload) -> dict:
                                         "results for it are not tested, not passed.")
                         record_exit(repo, session, digest, "unscanned", files)
                 else:
+                    if scan.valid_mark(current, digest):
+                        # Release this expired mark only after counting the block.
+                        repo.state.update("scanning.json", lambda d: d.pop(key) if d.get(key) == current else None)
                     out = {"decision": "block", "reason": instructions(session, digest, files)}
         elif seal.get("verdict") == "violations":
             bad = [f for f in seal.get("findings", []) if f.get("bucket") == "violation"]

@@ -57,9 +57,25 @@ BUCKETS = ("violation", "standing", "advisory", "unknown-pattern", "inconsistent
 IN_PROGRESS_SECONDS = 20 * 60
 
 
+def valid_mark(mark, digest: str) -> bool:
+    if not isinstance(mark, dict) or mark.get("hash") != digest:
+        return False
+    started = mark.get("time")
+    return type(started) in (int, float) and 0 <= started <= time.time()
+
+
 def in_progress(mark, digest: str) -> bool:
-    """Whether scanning.json marks a scan of this change set that can still be running."""
-    return mark.get("hash") == digest and time.time() - mark.get("time", 0) < IN_PROGRESS_SECONDS
+    return valid_mark(mark, digest) and time.time() - mark["time"] < IN_PROGRESS_SECONDS
+
+
+def begin_scan(repo, digest):
+    def begin(marks):
+        key = f"{repo.session}:{digest}"
+        # An expired mark stays put until the gate blocks on it.
+        if not valid_mark(marks.get(key), digest):
+            marks[key] = {"hash": digest, "session": repo.session, "time": int(time.time())}
+            oc._prune(marks)
+    repo.state.update("scanning.json", begin)
 
 
 class ScanError(Exception):
@@ -448,8 +464,8 @@ def verdict_of(findings) -> str:
     return "clean"
 
 
-def end_scan(repo, session: str) -> None:
-    """After a failed seal this session's scan is not going on any more, so the gate must ask again.
+def end_scan(repo, session: str, digest) -> None:
+    """End only the scan this seal was for, even if the findings were refused.
 
     Looks the repository up again only when that is what failed. Otherwise a
     session that started in the meantime could be taken for this one.
@@ -457,7 +473,15 @@ def end_scan(repo, session: str) -> None:
     try:
         if repo is None or not repo.state.available:
             repo = Repo(os.getcwd(), session)
-        repo.state.update("scanning.json", lambda d: d.clear() if d.get("session") == repo.session else None)
+        def remove(marks):
+            if digest:
+                marks.pop(f"{repo.session}:{digest}", None)
+            else:
+                # Git failed before we got a hash. Don't guess between concurrent scans.
+                ours = [k for k, m in marks.items() if isinstance(m, dict) and m.get("session") == repo.session]
+                if len(ours) == 1:
+                    del marks[ours[0]]
+        repo.state.update("scanning.json", remove)
     except (ScanError, OSError, ValueError, subprocess.SubprocessError):
         pass  # The mark runs out by itself, after IN_PROGRESS_SECONDS.
 
@@ -472,7 +496,7 @@ def main(argv) -> int:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 1
     cmd = args.pop(0)
-    repo = None
+    repo = digest = submitted = None
     try:
         repo = Repo(os.getcwd(), session)
         if cmd == "baseline":
@@ -503,18 +527,17 @@ def main(argv) -> int:
         elif cmd == "sweep":
             print(json.dumps({"hash": digest, "findings": repo.sweep(entries, "--all" in args)}, indent=2))
         elif cmd == "begin":
-            def begin(d):
-                # The same scan keeps its first time, so asking again can't keep the gate waiting.
-                started = d["time"] if in_progress(d, digest) else int(time.time())
-                d.update(hash=digest, session=repo.session, time=started)
-            repo.state.update("scanning.json", begin)
+            begin_scan(repo, digest)
             print(digest)
         elif cmd == "seal":
             if args[:1] != ["--findings"] or len(args) < 2:
                 raise ScanError("seal needs --findings FILE")
             if not repo.state.available:
                 raise ScanError("no state directory; cannot seal")
-            scanner = validate_findings(repo, digest, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
+            data = json.loads(Path(args[1]).read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("hash"), str):
+                submitted = data["hash"]
+            scanner = validate_findings(repo, digest, data, entries)
             mark_scanner_legacy(repo, scanner)
             findings = scanner + repo.sweep(entries)
             verdict = verdict_of(findings)
@@ -522,7 +545,7 @@ def main(argv) -> int:
                     "files": [rel for rel, _ in entries], "findings": findings}
             repo.seal_path(digest).parent.mkdir(exist_ok=True)
             repo.seal_path(digest).write_text(json.dumps(seal, indent=2))
-            repo.state.update("scanning.json", lambda d: d.clear())
+            end_scan(repo, session, digest)
             print(json.dumps({"hash": digest, "verdict": verdict,
                               "counts": {b: sum(1 for f in findings if f["bucket"] == b) for b in BUCKETS}}))
         elif cmd == "status":
@@ -533,7 +556,7 @@ def main(argv) -> int:
     except (ScanError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"orchid_scan: {e}", file=sys.stderr)
         if cmd == "seal":
-            end_scan(repo, session)
+            end_scan(repo, session, submitted or digest)
         return 2 if isinstance(e, (ScanError, subprocess.SubprocessError)) and "git" in str(e) else 1
     return 0
 
