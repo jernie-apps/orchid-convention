@@ -163,6 +163,8 @@ class LintTest(unittest.TestCase):
                      "```markdown\n## lint\nrun: repo\nreason: example\n```",
                      "- ```markdown\n  ## lint\n  run: repo\n  reason: example\n  ```",
                      "10. text\n1. - ~~~\n     ~~~~x\n  ## lint\n  run: repo\n  reason: example\n     ~~~",
+                     "- Example\n    ~~~\n  ## lint\n  run: repo\n  reason: example\n    ~~~",
+                     "- Example\n\n  lint\n  ----\n  run: repo\n  reason: example",
                      "## lint\nrun: repo\n  ~~~~\n~~~\nreason: example\n~~~~"):
             with self.subTest(text=text):
                 self.repo_lints(text)
