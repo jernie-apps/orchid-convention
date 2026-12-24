@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -169,11 +170,31 @@ class GateTest(unittest.TestCase):
         skill = re.search(r"\S+/skills/convention-detect/SKILL\.md", reason)
         self.assertTrue(Path(skill.group()).is_file())
 
-    def test_scan_in_progress_is_silent(self):
+    def test_a_scan_in_progress_does_not_block_and_is_said_once(self):
         self.hook("baseline", event="SessionStart")
         self.put("src/a.demo", "x\n")
         self.scan("begin")
+        out = self.hook("gate")
+        self.assertNotIn("decision", out)
+        self.assertIn("isn't sealed yet", out["systemMessage"])
         self.assertEqual(self.hook("gate"), {})
+
+    def test_beginning_again_does_not_keep_the_gate_waiting(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        mark = self.repo / ".git" / "orchid-convention" / "scanning.json"
+        for stop in ("block", "block", None):
+            self.scan("begin")
+            for minutes in (19, 21):
+                data = json.loads(mark.read_text())
+                mark.write_text(json.dumps(dict(data, time=int(time.time()) - minutes * 60)))
+                if minutes == 19:
+                    self.scan("begin")
+                    self.assertNotIn("decision", self.hook("gate"))
+                    self.assertLess(json.loads(mark.read_text())["time"], time.time() - 18 * 60)
+            out = self.hook("gate")
+            self.assertEqual(out.get("decision"), stop)
+        self.assertIn("UNSCANNED", out["systemMessage"])
 
     def test_clean_seal_passes(self):
         self.hook("baseline", event="SessionStart")
@@ -578,7 +599,7 @@ class GateTest(unittest.TestCase):
         self.hook("baseline", event="SessionStart")
         self.put("src/a.demo", "x\n")
         self.scan("begin")
-        self.assertEqual(self.hook("gate"), {})
+        self.assertNotIn("decision", self.hook("gate"))
         f = self.tmp / "old.json"
         for text in ('{"findings": []}', "not json"):
             self.scan("begin")
@@ -666,7 +687,7 @@ class GateTest(unittest.TestCase):
         f = self.tmp / "bad.json"
         f.write_text("not json")
         self.assertEqual(self.scan("seal", "--findings", str(f), check=False).returncode, 1)
-        self.assertEqual(self.hook("gate", session="s2"), {})
+        self.assertNotIn("decision", self.hook("gate", session="s2"))
 
     def test_seal_rejects_standing_under_the_old_capitals(self):
         self.commit_then_start(a="one\n")

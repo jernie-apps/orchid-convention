@@ -57,6 +57,11 @@ BUCKETS = ("violation", "standing", "advisory", "unknown-pattern", "inconsistent
 IN_PROGRESS_SECONDS = 20 * 60
 
 
+def in_progress(mark, digest: str) -> bool:
+    """Whether scanning.json marks a scan of this change set that can still be running."""
+    return mark.get("hash") == digest and time.time() - mark.get("time", 0) < IN_PROGRESS_SECONDS
+
+
 class ScanError(Exception):
     pass
 
@@ -498,8 +503,11 @@ def main(argv) -> int:
         elif cmd == "sweep":
             print(json.dumps({"hash": digest, "findings": repo.sweep(entries, "--all" in args)}, indent=2))
         elif cmd == "begin":
-            repo.state.update("scanning.json", lambda d: d.update(hash=digest, session=repo.session,
-                                                                  time=int(time.time())))
+            def begin(d):
+                # The same scan keeps its first time, so asking again can't keep the gate waiting.
+                started = d["time"] if in_progress(d, digest) else int(time.time())
+                d.update(hash=digest, session=repo.session, time=started)
+            repo.state.update("scanning.json", begin)
             print(digest)
         elif cmd == "seal":
             if args[:1] != ["--findings"] or len(args) < 2:

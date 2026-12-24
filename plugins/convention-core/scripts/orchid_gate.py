@@ -13,10 +13,12 @@ scan and seal it. Outcomes for a sealed change set:
   violations  block until fixed and rescanned
 
 Loop discipline: while a scan of this exact hash is in progress the gate
-passes without a word. A change set that stays unsealed or unfixed is blocked
-twice; on the third stop the gate lets the turn end, says once that the
-change is leaving unscanned (or with violations), and records the exit in
-state. Repeating the same block forever is a loop, not a gate.
+passes, and says once that the change isn't sealed yet. That ends 20 minutes
+after the scan began, also when it is begun again. A change set that stays
+unsealed or unfixed is blocked twice; on the third stop the gate lets the
+turn end, says once that the change is leaving unscanned (or with
+violations), and records the exit in state. Repeating the same block forever
+is a loop, not a gate.
 
 Degraded-capability notes (for example a missing linter) are surfaced here
 once per session, because the end of the turn is where a person is looking.
@@ -152,9 +154,11 @@ def gate(payload) -> dict:
                     current = json.loads((repo.state.dir / "scanning.json").read_text())
                 except (OSError, ValueError):
                     current = {}
-            in_progress = (current.get("hash") == digest
-                           and time.time() - current.get("time", 0) < scan.IN_PROGRESS_SECONDS)
-            if not in_progress:
+            if scan.in_progress(current, digest):
+                if repo.state.once(session, f"scanning:{digest}"):
+                    messages.append(f"A scan of this change set ({digest}, {len(files)} file(s)) has started and isn't "
+                                    "sealed yet. If the session ends before it is, the change is not scanned.")
+            else:
                 n = strikes(repo, session, digest, "unscanned")
                 if n > ESCALATE_AFTER and repo.state.available:
                     if repo.state.once(session, f"unscanned:{digest}"):

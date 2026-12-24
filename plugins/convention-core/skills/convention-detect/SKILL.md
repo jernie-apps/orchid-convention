@@ -11,7 +11,7 @@ You judge code against the installed convention rules and write down what you fi
 
 ## Steps
 
-1. `SCAN begin`: marks the scan as in progress, so the gate stays quiet while you work. It prints the change-set hash. Copy it into your findings file.
+1. `SCAN begin`: marks the scan as in progress, so the gate waits for it, up to 20 minutes. It prints the change-set hash. Copy it into your findings file.
 2. `SCAN rules`: lists, for each changed file, the rules you must judge by reading (`method: model` and `lint`) and the path of each rule file. Read every rule file you are given, the frontmatter and the body.
 3. `SCAN sweep`: the deterministic part. Every regex rule over the changed files, and full-repo regex rules over the whole repository. Do not repeat these; `seal` re-runs the sweep and merges it.
 4. Read each changed file in full and judge each rule listed for it. Use the rule's `statement`, `examples` and body. When unsure, say so in `evidence` rather than guessing a verdict.
