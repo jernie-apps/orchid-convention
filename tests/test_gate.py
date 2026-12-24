@@ -607,6 +607,64 @@ class GateTest(unittest.TestCase):
         self.put("src/a.demo", "x\n")
         self.assertIn("--session s1 before <file>", self.hook("gate")["reason"])
 
+    def test_a_file_that_git_now_ignores_is_still_there(self):
+        self.legacy()
+        self.commit_then_start(**{"a": "let Foo = 1\n", "caf\u00e9": "x\n"})
+        self.put(".gitignore", "a.demo\ncaf*\n")
+        self.git("rm", "-q", "--cached", "src/a.demo", "src/caf\u00e9.demo")
+        self.put("src/b.demo", "let Foo = 1\n")
+        self.put("src/caf\u00e9.demo", "SECRET=1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "standing"),
+                                          ("demo-naming-001", "src/b.demo", 1, "violation"),
+                                          ("demo-security-001", "src/caf\u00e9.demo", 1, "violation")])
+
+    def test_a_file_ignored_since_the_session_started_is_still_there(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.hook("baseline", event="SessionStart")
+        self.put(".gitignore", "a.demo\n")
+        self.put("src/b.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "violation")])
+
+    def test_a_refused_seal_asks_again_also_when_the_code_goes_back(self):
+        self.hook("baseline", event="SessionStart")
+        f = self.tmp / "old.json"
+        self.put("src/a.demo", "one\n")
+        f.write_text(json.dumps({"hash": self.scan("begin").stdout.strip(), "findings": []}))
+        self.put("src/a.demo", "two\n")
+        self.assertEqual(self.scan("seal", "--findings", str(f), check=False).returncode, 1)
+        self.put("src/a.demo", "one\n")
+        self.assertEqual(self.hook("gate")["decision"], "block")
+        self.scan("begin")
+        self.assertEqual(self.scan("seal", check=False).returncode, 1)
+        self.assertEqual(self.hook("gate")["decision"], "block")
+
+    def test_a_refused_seal_leaves_the_scan_of_another_session_alone(self):
+        for session in ("s1", "s2"):
+            self.hook("baseline", event="SessionStart", session=session)
+        self.put("src/a.demo", "one\n")
+        self.scan("begin", session="s2")
+        self.assertEqual(self.scan("seal", check=False).returncode, 1)
+        self.assertEqual(self.hook("gate", session="s2"), {})
+
+    def test_seal_rejects_standing_under_the_old_capitals(self):
+        self.commit_then_start(a="one\n")
+        self.git("mv", "src/a.demo", "src/A.demo")
+        found = dict(self.judged, bucket="standing", line=1)
+        self.assertEqual(self.seal([found], check=False).returncode, 1)
+
+    def test_legacy_restoring_one_file_leaves_the_others_old(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.put("src/b.demo", "let Foo = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old code")
+        self.put("src/a.demo", "fine\n")
+        self.hook("baseline", event="SessionStart")
+        self.put("src/b.demo", "let Foo = 1\nfine\n")
+        self.git("checkout", "--", "src/a.demo")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "standing")])
+
     def test_legacy_needs_a_reason(self):
         self.legacy("## legacy\nreport: standing\n")
         self.commit_then_start(a="let Foo = 1\n")

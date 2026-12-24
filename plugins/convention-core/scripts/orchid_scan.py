@@ -46,6 +46,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -90,16 +91,36 @@ def names(root: str, *args) -> list:
     return [x for x in git(root, *args, "-z").split("\0") if x]
 
 
+def on_disk(root: str, rel: str) -> bool:
+    """Whether this repository has a file under exactly this name, tracked, ignored or neither.
+
+    isfile alone also finds a.swift after its rename to A.swift on a file
+    system that ignores capitals, and files inside a submodule.
+    """
+    def plain(name):  # macOS can store an accent in another form than git prints
+        return unicodedata.normalize("NFC", name)
+
+    here = root
+    for part in rel.split("/"):
+        if here != root and os.path.lexists(os.path.join(here, ".git")):
+            return False
+        try:
+            if plain(part) not in map(plain, os.listdir(here)):
+                return False
+        except OSError:
+            return False
+        here = os.path.join(here, part)
+    return os.path.isfile(here)
+
+
 def dirty_paths(root: str, base: str) -> dict:
     """Files that differ from the base, sorted: path to whether the file is there now.
 
-    Git says what was deleted. The disk can't: a file system that ignores
-    capitals still finds a.swift after its rename to A.swift, and a deleted
-    folder can be back as a submodule, whose files are not part of this repository.
+    A file that git calls deleted can still be there, when it is only no longer tracked.
     """
     if base:
         diff = names(root, "diff", "--no-renames", "--name-status", base)
-        out = {rel: status != "D" for status, rel in zip(diff[::2], diff[1::2])}
+        out = {rel: status != "D" or on_disk(root, rel) for status, rel in zip(diff[::2], diff[1::2])}
     else:
         out = dict.fromkeys(names(root, "ls-files"), True)
     out.update(dict.fromkeys(names(root, "ls-files", "--others", "--exclude-standard"), True))
@@ -201,12 +222,10 @@ class Repo:
         """
         if self._now is None:
             there = dirty_paths(self.root, self.base())
-            restored = {rel for rel in self.dirty() if rel not in there}
-            tracked = set(names(self.root, "ls-files")) if restored else set()
             self._now = {}
-            for rel in sorted(restored.union(there)):
+            for rel in sorted(set(there).union(self.dirty())):
                 if self.covered(rel):
-                    here = there.get(rel, rel in tracked and os.path.isfile(os.path.join(self.root, rel)))
+                    here = there[rel] if rel in there else on_disk(self.root, rel)
                     self._now[rel] = (blob(self.root, rel) if here else "", rel in there)
         return self._now
 
@@ -263,9 +282,10 @@ class Repo:
         for rel, (b, differs) in self.now().items():
             if b == self.dirty().get(rel):
                 continue  # still has its old violations, so they can't have moved elsewhere
-            out.update(hits(rel, self.base_text(rel).split("\n")))
-            if b and not differs:  # back to what is committed: what it still has did not move either
-                out.subtract(hits(rel, self.lines(rel)))
+            old = Counter(hits(rel, self.base_text(rel).split("\n")))
+            if b and not differs:  # not in the change set, so what it still has has to be left out here
+                old -= Counter(hits(rel, self.lines(rel)))
+            out.update(old)
         return out
 
     def mark_legacy(self, findings):
@@ -366,8 +386,9 @@ def validate_findings(repo, digest, data, entries) -> list:
         raise ScanError(f"the findings are for hash {data.get('hash')}, and this change set is {digest}. "
                         "Put the hash that begin printed in the file; if the code changed since, scan again")
     changed = {rel for rel, _ in entries}
-    known = {rel for rel in changed.union(names(repo.root, "ls-files"), repo.now())
-             if os.path.isfile(os.path.join(repo.root, rel))}
+    known = {rel for rel, (b, _) in repo.now().items() if b}
+    known.update(rel for rel in names(repo.root, "ls-files")
+                 if rel not in repo.now() and os.path.isfile(os.path.join(repo.root, rel)))
     out = []
     for i, f in enumerate(data["findings"]):
         where = f"findings[{i}]"
@@ -433,6 +454,7 @@ def main(argv) -> int:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 1
     cmd = args.pop(0)
+    repo = None
     try:
         repo = Repo(os.getcwd(), session)
         if cmd == "baseline":
@@ -463,19 +485,15 @@ def main(argv) -> int:
         elif cmd == "sweep":
             print(json.dumps({"hash": digest, "findings": repo.sweep(entries, "--all" in args)}, indent=2))
         elif cmd == "begin":
-            repo.state.update("scanning.json", lambda d: d.update(hash=digest, time=int(time.time())))
+            repo.state.update("scanning.json", lambda d: d.update(hash=digest, session=repo.session,
+                                                                  time=int(time.time())))
             print(digest)
         elif cmd == "seal":
             if args[:1] != ["--findings"] or len(args) < 2:
                 raise ScanError("seal needs --findings FILE")
             if not repo.state.available:
                 raise ScanError("no state directory; cannot seal")
-            try:
-                scanner = validate_findings(repo, digest, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
-            except (ScanError, OSError, ValueError):
-                # This scan is not going on any more, so the gate must ask again.
-                repo.state.update("scanning.json", lambda d: d.clear() if d.get("hash") == digest else None)
-                raise
+            scanner = validate_findings(repo, digest, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
             mark_scanner_legacy(repo, scanner)
             findings = scanner + repo.sweep(entries)
             verdict = verdict_of(findings)
@@ -491,12 +509,12 @@ def main(argv) -> int:
                               "baseline": repo.baseline is not None, "session": repo.session}, indent=2))
         else:
             raise ScanError(f"unknown command '{cmd}'")
-    except ScanError as e:
+    except (ScanError, OSError, ValueError) as e:
         print(f"orchid_scan: {e}", file=sys.stderr)
-        return 2 if "git" in str(e) else 1
-    except (OSError, ValueError) as e:
-        print(f"orchid_scan: {e}", file=sys.stderr)
-        return 1
+        if cmd == "seal" and repo:
+            # This session's scan is not going on any more, so the gate must ask again.
+            repo.state.update("scanning.json", lambda d: d.clear() if d.get("session") == repo.session else None)
+        return 2 if isinstance(e, ScanError) and "git" in str(e) else 1
     return 0
 
 
