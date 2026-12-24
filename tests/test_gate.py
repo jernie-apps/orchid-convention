@@ -7,6 +7,7 @@ the quality of any model scan.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -232,15 +233,325 @@ class GateTest(unittest.TestCase):
         self.put("new.demo", "new\n")
         self.assertEqual(self.scan("list").stdout, "new.demo\n")
 
+    def session_file(self, session="s1"):
+        name = hashlib.sha256(session.encode()).hexdigest() + ".json"
+        return self.tmp / "user-state" / "orchid-convention" / "sessions" / name
+
+    def roots(self, session="s1"):
+        path = self.session_file(session)
+        return json.loads(path.read_text())["roots"] if path.exists() else []
+
+    @staticmethod
+    def state_dir(root):
+        gitdir = subprocess.check_output(["git", "-C", str(root), "rev-parse", "--absolute-git-dir"], text=True)
+        return Path(gitdir.strip()) / "orchid-convention"
+
+    def baseline_file(self, root, session="s1"):
+        return self.state_dir(root) / "baselines" / f"{session}.json"
+
     def test_worktree_bad_registry_does_not_hide_local_changes(self):
         self.hook("baseline", event="SessionStart")
         other = self.linked()
         self.assertEqual(self.guard(other / "a.demo"), {})
-        registry = self.tmp / "user-state" / "orchid-convention" / "worktrees.json"
-        self.assertTrue(registry.is_file())
-        registry.write_text('{"s1": {"roots": [null, 7, "relative", "/bad\\u0000path"]}}')
+        (other / "a.demo").write_text("new\n")
+        self.assertEqual(self.roots(), sorted([str(self.repo), str(other)]))
+        self.session_file().write_text('{"roots": [null, 7, "relative", "/bad\\u0000path"]}')
         self.put("local.demo", "new\n")
-        self.assertIn("local.demo", self.hook("gate")["reason"])
+        out = self.hook("gate")
+        self.assertIn("local.demo", out["reason"])
+        self.assertNotIn("systemMessage", out)
+        for corrupt in ("{not json", '{"roots": "everything"}', "null"):
+            with self.subTest(corrupt=corrupt):
+                self.put("local.demo", corrupt + "\n")  # A new change set, with blocks of its own.
+                self.session_file().write_text(corrupt)
+                first, second = self.hook("gate", session="s1"), self.hook("gate", session="s1")
+                self.assertIn("local.demo", first["reason"])
+                self.assertIn("may be unscanned", first["systemMessage"])
+                self.assertNotIn("systemMessage", second)
+                self.assertIn("local.demo", second["reason"])
+
+    def test_one_sessions_corrupt_file_does_not_affect_another(self):
+        self.hook("baseline", event="SessionStart")
+        self.hook("baseline", event="SessionStart", session="s2")
+        other = self.linked()
+        for session in ("s1", "s2"):
+            self.assertEqual(self.guard(other / "a.demo", session=session), {})
+        (other / "a.demo").write_text("new\n")
+        self.session_file("s1").write_text("{not json")
+        out = self.hook("gate", session="s2")
+        self.assertIn(str(other), out["reason"])
+        self.assertNotIn("systemMessage", out)
+
+    def test_missing_or_corrupt_baseline_of_a_remembered_worktree_is_said_once(self):
+        first, second = self.linked("one"), self.linked("two")
+        for session, damage in (("s1", lambda p: p.write_text('{"head": 7}')), ("s2", lambda p: p.unlink())):
+            self.hook("baseline", event="SessionStart", session=session)
+            for root in (first, second):
+                self.assertEqual(self.guard(root / "a.demo", session=session), {})
+                (root / "a.demo").write_text(session + "\n")
+            damage(self.baseline_file(first, session))
+            out = self.hook("gate", session=session)
+            self.assertIn(f"no readable baseline for {first}", out["systemMessage"])
+            self.assertIn(str(second), out["reason"])
+            self.assertNotIn(str(first), out["reason"])
+            self.assertNotIn(str(first), self.hook("gate", session=session).get("systemMessage", ""))
+            self.guard(first / "b.demo", session=session)  # The guard takes a readable baseline again.
+            self.assertIsNotNone(json.loads(self.baseline_file(first, session).read_text()).get("head"))
+
+    def test_a_retaken_baseline_is_said(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        self.assertEqual(self.guard(other / "a.demo"), {})
+        self.baseline_file(other).write_text("{broken")
+        self.assertIn("taken again", self.guard(other / "a.demo")["systemMessage"])
+
+    def test_session_without_an_id_is_not_remembered_and_says_so_once(self):
+        payload = {"cwd": str(self.repo), "hook_event_name": "SessionStart"}
+        self.raw("baseline", payload)
+        other = self.linked()
+        write = dict(payload, hook_event_name="PreToolUse", tool_name="Write",
+                     tool_input={"file_path": str(other / "a.demo"), "content": "new\n"})
+        self.assertIn("no session id", self.raw("guard", write)["systemMessage"])
+        self.assertEqual(self.raw("guard", write), {})
+        (other / "a.demo").write_text("new\n")
+        self.assertFalse((self.tmp / "user-state" / "orchid-convention" / "sessions").exists()
+                         and any((self.tmp / "user-state" / "orchid-convention" / "sessions").iterdir()))
+        self.assertFalse(self.baseline_file(other, "no-session").exists())
+        self.put("local.demo", "new\n")
+        out = self.raw("gate", dict(payload, hook_event_name="Stop"))
+        self.assertIn("local.demo", out["reason"])
+        self.assertNotIn(str(other), out["reason"])
+
+    def raw(self, layer, payload, *args, env=None):
+        proc = subprocess.run([BASH, str(HOOK), layer, *args], input=json.dumps(payload), capture_output=True,
+                              text=True, env=env or self.env, timeout=60)
+        self.assertIn(proc.returncode, (0, 2), proc.stderr)
+        if proc.returncode == 2:
+            return {"exit": 2, "stderr": proc.stderr}
+        return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+    def test_a_denied_write_never_registers_a_checkout(self):
+        (self.tmp / "packs" / "convention-demo" / "guard.json").write_text(json.dumps({"stack": "demo", "rules": [
+            {"id": "demo-naming-001", "pattern": "Foo", "file_glob": "**/*.demo", "severity": "block",
+             "overridable": True, "message": "No Foo."}]}))
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        patch = f"*** Begin Patch\n*** Add File: {other}/a.demo\n+Foo\n*** End Patch"
+        codex = {"session_id": "c1", "cwd": str(self.repo), "hook_event_name": "PreToolUse",
+                 "tool_name": "apply_patch", "tool_input": {"command": patch}}
+        claude = dict(codex, session_id="s1", tool_name="Write",
+                      tool_input={"file_path": str(other / "a.demo"), "content": "Foo\n"})
+        for _ in range(3):
+            self.assertEqual(self.raw("guard", codex, "--host", "codex")["exit"], 2)
+            # A Claude-shaped payload sent to the Codex hook is still a denial there.
+            self.assertEqual(self.raw("guard", dict(claude, session_id="c2"), "--host", "codex")["exit"], 2)
+        for session in ("c1", "c2"):
+            self.assertEqual(self.roots(session), [])
+            self.assertFalse(self.baseline_file(other, session).exists())
+        for attempt in range(3):
+            decision = self.raw("guard", claude)["hookSpecificOutput"]["permissionDecision"]
+            self.assertEqual(decision, "ask" if attempt == 2 else "deny")
+        self.assertIn(str(other), self.roots())
+
+    def test_concurrent_first_writes_take_one_baseline_and_keep_both_checkouts(self):
+        self.hook("baseline", event="SessionStart")
+        first, second = self.linked("one"), self.linked("two")
+        for i in range(200):
+            (first / f"dirty{i}.demo").write_text("dirty\n")
+        payloads = [{"session_id": "s1", "cwd": str(self.repo), "hook_event_name": "PreToolUse",
+                     "tool_name": "Write", "tool_input": {"file_path": str(root / name), "content": "x\n"}}
+                    for root, name in ((first, "a.demo"), (first, "b.demo"), (second, "c.demo"))]
+        procs = [subprocess.Popen([BASH, str(HOOK), "guard"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, env=self.env) for _ in payloads]
+        for proc, payload in zip(procs, payloads):
+            proc.stdin.write(json.dumps(payload))
+            proc.stdin.close()
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=60), 0, proc.stderr.read())
+            self.assertEqual(proc.stdout.read(), "")
+        self.assertEqual(self.roots(), sorted(map(str, (self.repo, first, second))))
+        taken = json.loads(self.baseline_file(first).read_text())
+        (first / "a.demo").write_text("x\n")
+        self.guard(first / "d.demo")
+        self.assertEqual(json.loads(self.baseline_file(first).read_text()), taken)
+        self.assertEqual(len(taken["dirty"]), 200)
+
+    def test_a_slow_baseline_does_not_delay_another_checkout(self):
+        self.hook("baseline", event="SessionStart")
+        slow, quick = self.linked("slow"), self.linked("quick")
+        (slow / "dirty.demo").write_text("dirty\n")
+        started = self.tmp / "hashing"
+        real = shutil.which("git")
+        fake = self.tmp / "bin"
+        fake.mkdir()
+        (fake / "git").write_text(f"""#!/bin/sh
+case "$*" in *"{slow}"*hash-object*) : > "{started}"; sleep 8 ;; esac
+exec "{real}" "$@"
+""")
+        (fake / "git").chmod(0o755)
+        env = dict(self.env, PATH=f"{fake}{os.pathsep}{self.env['PATH']}")
+        payload = {"session_id": "s1", "cwd": str(self.repo), "hook_event_name": "PreToolUse", "tool_name": "Write",
+                   "tool_input": {"file_path": str(slow / "a.demo"), "content": "x\n"}}
+        first = subprocess.Popen([BASH, str(HOOK), "guard"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                 env=env)
+        first.stdin.write(json.dumps(payload))
+        first.stdin.close()
+        try:
+            deadline = time.monotonic() + 20
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started.exists())
+            begun = time.monotonic()
+            self.assertEqual(self.hook("guard", event="PreToolUse", env=env, tool_name="Write",
+                                       tool_input={"file_path": str(quick / "a.demo"), "content": "x\n"}), {})
+            self.assertLess(time.monotonic() - begun, 5)
+            self.assertIn(str(quick), self.roots())
+        finally:
+            self.assertEqual(first.wait(timeout=60), 0)
+        self.assertEqual(sorted(self.roots()), sorted(map(str, (self.repo, slow, quick))))
+
+    def test_worktree_that_became_part_of_another_repository_is_not_checked(self):
+        self.hook("baseline", event="SessionStart")
+        inner = self.repo / "vendor" / "lib"
+        inner.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(inner)], check=True)
+        self.assertEqual(self.guard(inner / "a.demo"), {})
+        (inner / "a.demo").write_text("new\n")
+        self.assertIn(str(inner), self.hook("gate", session="s1")["reason"])
+        shutil.rmtree(inner / ".git")
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        out = self.hook("gate", cwd=str(plain))
+        self.assertNotIn(f"Worktree {inner}", out.get("reason", ""))
+        self.assertIn("vendor/lib/a.demo", out["reason"])
+        self.assertNotIn("systemMessage", out)
+
+    def test_session_files_are_private(self):
+        self.hook("baseline", event="SessionStart")
+        self.assertEqual(self.guard(self.linked() / "a.demo"), {})
+        folder = self.session_file().parent
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        for p in folder.iterdir():
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600, p.name)
+        self.assertEqual(self.baseline_file(self.repo).stat().st_mode & 0o777, 0o600)
+        code = ("import os, sys; sys.path.insert(0, sys.argv[1]); os.umask(0)\n"
+                "import orchid_common as oc, threading; from pathlib import Path\n"
+                "seen = []; p = Path(sys.argv[2])\n"
+                "real = os.replace\n"
+                "def spy(a, b):\n"
+                "    seen.append(os.stat(a).st_mode & 0o777); real(a, b)\n"
+                "os.replace = spy; oc.write_private(p, 'x'); print(seen[0], os.stat(p).st_mode & 0o777)")
+        out = subprocess.check_output([sys.executable, "-c", code, str(SCRIPTS), str(self.tmp / "f.json")], text=True)
+        self.assertEqual(out.split(), [str(0o600), str(0o600)])
+
+    def test_old_session_files_and_baselines_go_and_active_ones_stay(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        self.assertEqual(self.guard(other / "a.demo"), {})
+        old = time.time() - 31 * 24 * 3600
+        for p in (self.session_file(), self.baseline_file(other), self.baseline_file(self.repo)):
+            os.utime(p, (old, old))
+        self.guard(other / "b.demo")
+        self.hook("gate")
+        for p in (self.session_file(), self.baseline_file(other), self.baseline_file(self.repo)):
+            self.assertGreater(p.stat().st_mtime, old + 3600, p)
+        for i in range(40):
+            self.hook("baseline", event="SessionStart", session=f"new{i}")
+            self.guard(other / "c.demo", session=f"new{i}")
+        self.assertTrue(self.baseline_file(other).is_file())
+        self.assertIn(str(other), self.roots())
+        stale = [self.session_file("new0"), self.session_file("new0").with_suffix(".lock"),
+                 self.baseline_file(other, "new0"), self.baseline_file(self.repo, "new0")]
+        for p in stale + [self.session_file().with_suffix(".lock")]:
+            os.utime(p, (old, old))
+        self.hook("baseline", event="SessionStart", session="later")
+        self.guard(other / "c.demo", session="later")
+        for p in stale:
+            self.assertFalse(p.exists(), p)
+        self.assertTrue(self.baseline_file(other).is_file())
+        self.assertTrue(self.session_file().with_suffix(".lock").is_file())
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes to read-only folders")
+    def test_read_only_state_fails_open_with_one_note(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("local.demo", "new\n")
+        state = self.repo / ".git" / "orchid-convention"
+        shared = self.tmp / "user-state" / "orchid-convention"
+        shared.mkdir(parents=True, exist_ok=True)
+        try:
+            for folder in (state, shared):
+                folder.chmod(0o555)
+            self.assertIn("ends unscanned", self.hook("gate")["systemMessage"])
+            self.assertNotIn("decision", self.hook("gate"))
+            for cmd in (["begin"], ["seal", "--findings", str(self.tmp / "none.json")]):
+                out = self.scan(*cmd, check=False)
+                self.assertEqual(out.returncode, 3, out.stderr)
+                self.assertIn("ORCHID_STATE_DIR", out.stderr)
+                self.assertEqual(out.stdout, "")
+            # With nowhere to keep a note, the guard says it on each write, and never fails.
+            self.assertNotIn("failed", self.guard(self.repo / "x.demo")["systemMessage"])
+            shared.chmod(0o755)
+            self.assertIn("baseline", self.guard(self.repo / "y.demo")["systemMessage"])
+            self.assertEqual(self.guard(self.repo / "z.demo"), {})
+        finally:
+            for folder in (state, shared):
+                folder.chmod(0o755)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes to read-only folders")
+    def test_guard_says_once_what_it_could_not_record(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        gitdir = self.state_dir(other).parent
+        gitdir.chmod(0o555)
+        try:
+            first = self.guard(other / "a.demo")
+            self.assertIn("could not record the baseline", first["systemMessage"])
+            self.assertEqual(self.guard(other / "b.demo"), {})
+        finally:
+            gitdir.chmod(0o755)
+
+    def test_malformed_nested_state_is_empty(self):
+        self.hook("baseline", event="SessionStart")
+        state = self.repo / ".git" / "orchid-convention"
+        (state / "notices.json").write_text('{"s1": null}')
+        (state / "gate-strikes.json").write_text("{}")
+        self.put("local.demo", "new\n")
+        digest = self.scan("hash").stdout.strip()
+        (state / "gate-strikes.json").write_text(json.dumps({f"s1:{digest}:unscanned": None}))
+        out = self.hook("gate")
+        self.assertEqual(out.get("decision"), "block")
+        self.assertNotIn("failed", out.get("systemMessage", ""))
+
+    def test_printed_commands_carry_the_state_folder_of_the_hook(self):
+        self.env["ORCHID_STATE_DIR"] = str(self.tmp / "sandbox's state")
+        self.hook("baseline", event="SessionStart")
+        self.put("local.demo", "new\n")
+        reason = self.hook("gate")["reason"]
+        cmd = next(line for line in reason.splitlines() if line.endswith(" begin"))
+        self.assertIn("ORCHID_STATE_DIR=", cmd)
+        env = dict(self.env)
+        env.pop("ORCHID_STATE_DIR")
+        gitdir = self.repo / ".git"
+        if os.geteuid() != 0:
+            gitdir.chmod(0o555)
+        try:
+            digest = subprocess.check_output([BASH, "-c", cmd], cwd=self.tmp, env=env, text=True).strip()
+        finally:
+            gitdir.chmod(0o755)
+        self.assertIn(digest, reason)
+        self.assertIn("isn't sealed yet", self.hook("gate")["systemMessage"])
+
+    def test_baseline_and_gate_with_thousands_of_files_are_quick(self):
+        for i in range(4000):
+            self.put(f"untracked/f{i}.txt", f"{i}\n")
+        started = time.monotonic()
+        self.hook("baseline", event="SessionStart")
+        self.assertLess(time.monotonic() - started, 5)
+        for i in range(7000):
+            self.put(f"covered/f{i}.demo", f"{i}\n")
+        started = time.monotonic()
+        self.assertEqual(self.hook("gate").get("decision"), "block")
+        self.assertLess(time.monotonic() - started, 15)
 
     def test_change_set_respects_baseline_and_coverage(self):
         self.put("src/dirty.demo", "pre-existing\n")

@@ -34,7 +34,8 @@ Non-overridable rules ignore the setting.
 The scanner never chooses the verdict. seal derives it: any violation (from
 the scanner or the sweep) gives 'violations'; otherwise any standing finding
 gives 'standing'; otherwise 'clean'. Exit 0 on success, 1 on a usage or
-validation error, 2 when the repository cannot be read.
+validation error, 2 when the repository cannot be read, 3 when begin or seal
+cannot save to the state folder (see ORCHID_STATE_DIR).
 """
 from __future__ import annotations
 
@@ -55,6 +56,7 @@ import validate_rules as vr  # noqa: E402
 
 BUCKETS = ("violation", "standing", "advisory", "unknown-pattern", "inconsistent")
 IN_PROGRESS_SECONDS = 20 * 60
+KEEP_SECONDS = 30 * 24 * 3600  # Session files and baselines not used for this long are removed.
 
 
 def valid_mark(mark, digest: str) -> bool:
@@ -75,11 +77,28 @@ def begin_scan(repo, digest):
         if not valid_mark(marks.get(key), digest):
             marks[key] = {"hash": digest, "session": repo.session, "time": int(time.time())}
             oc._prune(marks)
-    repo.state.update("scanning.json", begin)
+        return True
+    need_state(repo.state, "cannot begin")
+    if repo.state.update("scanning.json", begin) is not True:
+        raise StateError(repo.state, "begin could not mark the scan")
 
 
 class ScanError(Exception):
     pass
+
+
+class StateError(ScanError):
+    """begin or seal could not save what the gate reads."""
+
+    def __init__(self, state, what):
+        super().__init__(f"{what}: {state.dir or state.blocked} can't be written, so the gate can't see it. If a "
+                         "sandbox keeps it read-only, set ORCHID_STATE_DIR to a folder it can write, for the hooks "
+                         "and these commands")
+
+
+def need_state(state, what):
+    if not state.available:
+        raise StateError(state, what) if state.blocked else ScanError(f"no state directory; {what}")
 
 
 def git(root: str, *args, check=True) -> str:
@@ -105,6 +124,27 @@ def blob(root: str, rel: str, keep: bool = False) -> str:
     if os.path.realpath(full) != full:
         return "link:" + git(root, "hash-object", "--no-filters", "--", rel).strip()
     return git(root, "hash-object", "--no-filters", *(["-w"] if keep else []), "--", rel).strip()
+
+
+def blobs(root: str, rels, keep: bool = False) -> dict:
+    """blob() for many files, in one git call for each kind."""
+    plain, links, odd = [], [], []
+    for rel in rels:
+        full = os.path.join(root, rel)
+        # --stdin-paths reads one name a line, and unquotes one that starts with a quote.
+        (odd if "\n" in rel or rel.startswith('"') else links if os.path.realpath(full) != full else plain).append(rel)
+    out = {rel: blob(root, rel, keep) for rel in odd}
+    for group, write, mark in ((plain, keep, ""), (links, False, "link:")):
+        if not group:
+            continue
+        proc = subprocess.run(["git", "-C", root, "hash-object", "--no-filters"] + (["-w"] if write else [])
+                              + ["--stdin-paths"], input="".join(rel + "\n" for rel in group),
+                              capture_output=True, text=True, timeout=60)
+        ids = proc.stdout.split()
+        if proc.returncode != 0 or len(ids) != len(group):
+            raise ScanError(f"git hash-object: {proc.stderr.strip()}")
+        out.update((rel, mark + i) for rel, i in zip(group, ids))
+    return out
 
 
 def names(root: str, *args) -> list:
@@ -153,43 +193,181 @@ def baseline_path(state, session):
     return state.dir / "baselines" / f"{_safe(session)}.json"
 
 
-def written_roots(session):
-    """The checkouts this session started in or wrote to. The agent can change its cwd, so this is not in one of them."""
-    entry = oc.State("", shared=True).read("worktrees.json").get(session)
-    roots = entry.get("roots") if isinstance(entry, dict) else None
-    if not isinstance(roots, list):
-        return set()
-    return {r for r in roots if isinstance(r, str) and os.path.isabs(r) and "\0" not in r}
+def read_baseline(state, session):
+    """The session's baseline in this checkout, or None when it is missing or not one."""
+    if not state.available or not session:
+        return None
+    try:
+        data = json.loads(baseline_path(state, session).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    ok = (isinstance(data, dict) and isinstance(data.get("head"), str) and isinstance(data.get("dirty"), dict)
+          and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})?", data["head"])
+          and all(isinstance(v, str) for v in data["dirty"].values()))
+    return data if ok else None
 
 
-def remember(session, states):
-    """Capture the first write in each checkout before the host can change it."""
-    roots = set(states) - {""}
+_TOUCHED = set()
 
-    def known(root):
-        return states[root].available and baseline_path(states[root], session).is_file()
 
-    if roots <= written_roots(session) and all(map(known, roots)):
+def touch(path):
+    """Mark a file of an active session as used, at most once per hook run, so it isn't removed as old."""
+    if path is not None and path not in _TOUCHED:
+        _TOUCHED.add(path)
+        try:
+            os.utime(path)
+        except OSError:
+            pass
+
+
+def remove_old(folder: Path):
+    """Remove the files that no hook has used for KEEP_SECONDS, with the lock of each JSON file."""
+    cutoff = time.time() - KEEP_SECONDS
+    used = {}
+    try:
+        files = list(folder.iterdir())
+    except OSError:
         return
-    failed = []
-
-    def add(data):
-        # Two tools can reach a new checkout at once. Only the first takes its baseline.
-        for root in sorted(roots):
+    for p in files:
+        try:
+            used[p] = p.stat().st_mtime
+        except OSError:
+            pass
+    for p in used:
+        if used.get(p.with_suffix(".json") if p.suffix == ".lock" else p, used[p]) < cutoff:
             try:
-                if not known(root):
-                    Repo(root, session).record_baseline()
-                if not known(root):
-                    failed.append(root)
-            except (OSError, ValueError, ScanError, subprocess.SubprocessError):
-                failed.append(root)
-        data[session] = {"roots": sorted((written_roots(session) | roots) - set(failed)), "t": int(time.time())}
-        oc._prune(data, 64)
+                p.unlink()
+            except OSError:
+                pass
+
+
+class Session:
+    """The checkouts one session started in or wrote to, in a file of its own.
+
+    The agent can change its cwd, so this is not kept in one of them, but in
+    <shared state>/sessions/<sha256 of the id>.json, a folder only the user can
+    read. Sessions never share a file or a lock. A session without an id has no
+    file, and only the checkout it stops in is checked.
+    """
+
+    def __init__(self, session: str):
+        self.path = None
+        if not oc.has_id(session):
+            return
+        shared = oc.State("", shared=True)
+        if not shared.available:
+            return
+        folder = shared.dir / "sessions"
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(folder, 0o700)
+        except OSError:
+            return
+        if os.access(folder, os.W_OK | os.X_OK):
+            self.path = folder / (hashlib.sha256(session.encode("utf-8", "surrogateescape")).hexdigest() + ".json")
+
+    def read(self):
+        """(data, readable). A file that is missing is empty; one that can't be read is lost."""
+        if self.path is None:
+            return {}, True
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}, True
+        except (OSError, ValueError):
+            return {}, False
+        if (not isinstance(data, dict) or not isinstance(data.get("roots", []), list)
+                or not isinstance(data.get("notes", []), list)):
+            return {}, False
+        return data, not data.get("lost")
+
+    def roots(self):
+        """(roots, readable): readable is False when earlier roots may have been lost."""
+        data, readable = self.read()
+        return {r for r in data.get("roots", []) if isinstance(r, str) and os.path.isabs(r) and "\0" not in r}, readable
+
+    def update(self, fn) -> bool:
+        """Change the file under this session's own lock. False when it can't be saved."""
+        if self.path is None:
+            return False
+        try:
+            with oc.Locked(self.path.with_suffix(".lock")):
+                new = not self.path.exists()
+                data, readable = self.read()
+                if not readable:
+                    data["lost"] = True  # Said once by the gate, which then can't name what was lost.
+                fn(data)
+                data["t"] = int(time.time())
+                oc.write_private(self.path, json.dumps(data, sort_keys=True))
+                _TOUCHED.add(self.path)
+        except OSError:
+            return False
+        if new:
+            remove_old(self.path.parent)  # A lock goes with its session file, which every hook run keeps.
         return True
-    if not oc.State("", shared=True).update("worktrees.json", add):
-        raise ScanError("no folder to remember it in")
-    if failed:
-        raise ScanError("no state in " + ", ".join(failed))
+
+    def once(self, key: str):
+        """True the first time this session says key, None when that can't be kept here."""
+        seen = []
+
+        def fn(data):
+            notes = data.setdefault("notes", [])
+            seen.append(key in notes)
+            if key not in notes:
+                notes.append(key)
+        return (not seen[0]) if self.update(fn) else None
+
+    def touch(self):
+        if self.path is not None and self.path.exists():
+            touch(self.path)
+
+
+def say_once(session, key, states=()) -> bool:
+    """Whether to say this now: once per session where a note can be kept anywhere, else every time."""
+    for seen in [Session(session).once(key)] + [st.once(session, key, unknown=None) for st in states]:
+        if seen is not None:
+            return seen
+    return True
+
+
+def remember(session, states) -> list:
+    """Before the first write in each checkout, take its baseline there, then remember it for this session.
+
+    Each checkout takes its first baseline under a lock of its own, so a slow
+    one never makes another wait, and of two writes at once only the first
+    takes it. Returns what went wrong, (key, text) for each.
+    """
+    if not oc.has_id(session):
+        return []
+    session_file = Session(session)
+    known, _ = session_file.roots()
+    session_file.touch()
+    problems, new = [], []
+    for root in sorted(set(states) - {""}):
+        state = states[root]
+        try:
+            if not state.available:
+                raise ScanError("no writable state folder")
+            if read_baseline(state, session) is None:
+                with oc.Locked(state.dir / "baseline.lock"):
+                    if read_baseline(state, session) is None:
+                        if baseline_path(state, session).exists():
+                            problems.append((f"baseline-retaken:{root}",
+                                             f"the baseline in {root} was unreadable and was taken again; "
+                                             "changes made there before now may be unscanned"))
+                        Repo(root, session).record_baseline()
+            touch(baseline_path(state, session))
+        except (OSError, ValueError, ScanError, subprocess.SubprocessError) as e:
+            problems.append((f"no-baseline:{root}", f"could not record the baseline in {root} ({e}); "
+                                                    "the gate may miss changes there"))
+            continue
+        if root not in known:
+            new.append(root)
+    if new and not session_file.update(lambda data: data.update(roots=sorted(
+            {r for r in data.get("roots", []) if isinstance(r, str)} | set(new)))):
+        problems.append(("not-remembered", "could not remember " + ", ".join(new) + " for this session, so the "
+                                           "gate may miss changes there unless the session stops in it"))
+    return problems
 
 
 class Repo:
@@ -211,28 +389,20 @@ class Repo:
         return files[-1].stem if files else ""
 
     def _read_baseline(self):
-        if not self.state.available or not self.session:
-            return None
-        try:
-            data = json.loads(baseline_path(self.state, self.session).read_text())
-            if isinstance(data, dict) and isinstance(data.get("head"), str) and isinstance(data.get("dirty"), dict):
-                return data
-        except (OSError, ValueError):
-            return None
+        return read_baseline(self.state, self.session)
 
     def record_baseline(self) -> dict:
+        """HEAD and the covered files already changed. The content of those is kept, to compare with later."""
         base = head(self.root)
-        dirty = {}
-        for rel, there in dirty_paths(self.root, base).items():
-            dirty[rel] = blob(self.root, rel, keep=bool(self.covered(rel))) if there else ""
+        there = {rel: on_disk for rel, on_disk in dirty_paths(self.root, base).items() if self.covered(rel)}
+        ids = blobs(self.root, [rel for rel, on_disk in there.items() if on_disk], keep=True)
+        dirty = {rel: ids.get(rel, "") for rel in there}
         data = {"head": base, "dirty": dirty, "time": int(time.time())}
         if self.state.available:
             d = self.state.dir / "baselines"
             d.mkdir(exist_ok=True)
-            baseline_path(self.state, self.session).write_text(json.dumps(data))
-            old = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime)[:-32]
-            for p in old:
-                p.unlink()
+            remove_old(d)
+            oc.write_private(baseline_path(self.state, self.session), json.dumps(data))
         return data
 
     def covered(self, rel: str) -> list:
@@ -290,8 +460,9 @@ class Repo:
         if self._now is None:
             there = dirty_paths(self.root, self.base())
             rest = still_there(self.root, [rel for rel in self.dirty() if rel not in there and self.covered(rel)])
-            self._now = {rel: (blob(self.root, rel) if there.get(rel, rel in rest) else "", rel in there)
-                         for rel in sorted(set(there).union(self.dirty())) if self.covered(rel)}
+            rels = [rel for rel in sorted(set(there).union(self.dirty())) if self.covered(rel)]
+            ids = blobs(self.root, [rel for rel in rels if there.get(rel, rel in rest)])
+            self._now = {rel: (ids.get(rel, ""), rel in there) for rel in rels}
         return self._now
 
     def legacy(self, rel: str, rule: dict) -> bool:
@@ -577,8 +748,7 @@ def main(argv) -> int:
         elif cmd == "seal":
             if args[:1] != ["--findings"] or len(args) < 2:
                 raise ScanError("seal needs --findings FILE")
-            if not repo.state.available:
-                raise ScanError("no state directory; cannot seal")
+            need_state(repo.state, "cannot seal")
             data = json.loads(Path(args[1]).read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("hash"), str):
                 submitted = data["hash"]
@@ -588,8 +758,11 @@ def main(argv) -> int:
             verdict = verdict_of(findings)
             seal = {"hash": digest, "verdict": verdict, "time": int(time.time()), "session": repo.session,
                     "files": [rel for rel, _ in entries], "findings": findings}
-            repo.seal_path(digest).parent.mkdir(exist_ok=True)
-            repo.seal_path(digest).write_text(json.dumps(seal, indent=2))
+            try:
+                repo.seal_path(digest).parent.mkdir(exist_ok=True)
+                repo.seal_path(digest).write_text(json.dumps(seal, indent=2))
+            except OSError as e:
+                raise StateError(repo.state, f"seal could not save the seal ({e.strerror})")
             end_scan(repo, session, digest)
             print(json.dumps({"hash": digest, "verdict": verdict,
                               "counts": {b: sum(1 for f in findings if f["bucket"] == b) for b in BUCKETS}}))
@@ -602,6 +775,8 @@ def main(argv) -> int:
         print(f"orchid_scan: {e}", file=sys.stderr)
         if cmd == "seal":
             end_scan(repo, session, submitted or digest)
+        if isinstance(e, StateError):
+            return 3
         return 2 if isinstance(e, (ScanError, subprocess.SubprocessError)) and "git" in str(e) else 1
     return 0
 

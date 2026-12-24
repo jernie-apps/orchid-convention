@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -231,9 +232,17 @@ def parse_apply_patch(patch: str):
     return out
 
 
+NO_SESSION = "no-session"
+
+
 def session_id(payload):
     return str(payload.get("session_id") or payload.get("conversation_id")
-               or payload.get("thread_id") or "no-session")
+               or payload.get("thread_id") or NO_SESSION)
+
+
+def has_id(session: str) -> bool:
+    """Whether the host named the session. One without a name is not remembered across checkouts."""
+    return bool(session) and session != NO_SESSION
 
 
 def normalize(payload: dict) -> Event:
@@ -493,11 +502,14 @@ class State:
                     self.dir = Path(out.stdout.strip()) / "orchid-convention"
             except (OSError, subprocess.SubprocessError):
                 self.dir = None
+        self.blocked = None  # The folder, when it is known but can't be written: a sandbox, or mode 0555.
         if self.dir is not None:
             try:
                 self.dir.mkdir(parents=True, exist_ok=True)
             except OSError:
-                self.dir = None
+                self.blocked, self.dir = self.dir, None
+        if self.dir is not None and not os.access(self.dir, os.W_OK | os.X_OK):
+            self.blocked, self.dir = self.dir, None
 
     @property
     def available(self) -> bool:
@@ -530,10 +542,12 @@ class State:
         except OSError:
             return None
 
-    def once(self, session: str, key: str) -> bool:
-        """True the first time key is seen this session, and always when state is unavailable."""
+    def once(self, session: str, key: str, unknown=True):
+        """True the first time key is seen this session, and unknown when state is unavailable."""
         def fn(data):
-            seen = data.setdefault(session, {"t": 0, "keys": []})
+            seen = data.get(session)
+            if not isinstance(seen, dict) or not isinstance(seen.get("keys"), list):
+                seen = data[session] = {"t": 0, "keys": []}
             seen["t"] = int(time.time())
             if key in seen["keys"]:
                 return False
@@ -541,7 +555,7 @@ class State:
             _prune(data)
             return True
         result = self.update("notices.json", fn)
-        return True if result is None else result
+        return unknown if result is None else result
 
     def note(self, name: str, text):
         """Write (or with None, remove) a degraded-capability note for the gate to surface."""
@@ -556,6 +570,41 @@ class State:
                 (d / name).write_text(text, encoding="utf-8")
         except OSError:
             pass
+
+
+def write_private(path: Path, text: str):
+    """Replace a file in one step, readable by its owner only, also while it is being written."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Locked:
+    """An exclusive lock on one file, for as long as the with block runs."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
 
 
 def _prune(data: dict, keep: int = 32):
