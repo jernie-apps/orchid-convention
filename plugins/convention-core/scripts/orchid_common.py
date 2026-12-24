@@ -246,35 +246,44 @@ def discover_packs():
 
 # ------------------------------------------------------------- repo tier
 
-def repo_overrides(root: str, stack: str) -> dict:
-    """Rule ids the repo switched off in .orchid/conventions/<stack>.md, with reasons.
-
-    A block counts only with both 'override: global' and a non-empty 'reason:'.
-    Headings of any depth are read; only a heading that is a rule id opens a block.
-    """
+def _repo_blocks(root: str, stack: str):
+    """Yield (heading, fields) for every heading in .orchid/conventions/<stack>.md, at any depth."""
     path = Path(root or ".") / ".orchid" / "conventions" / f"{stack}.md"
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return {}
-    out, current, fields = {}, None, {}
-
-    def close():
-        if current and fields.get("override") == "global" and fields.get("reason"):
-            out[current] = fields["reason"]
-
+        return
+    current, fields = None, {}
     for line in text.split("\n"):
         m = re.match(r"^#+\s+`?([^\s`]+)`?\s*$", line)
         if m:
-            close()
-            current = m.group(1) if ID_RE.match(m.group(1)) else None
-            fields = {}
+            if current:
+                yield current, fields
+            current, fields = m.group(1), {}
             continue
-        m = re.match(r"^\s*(override|reason):\s*(.*?)\s*$", line)
+        m = re.match(r"^\s*(override|report|reason):\s*(.*?)\s*$", line)
         if m and current:
             fields[m.group(1)] = m.group(2)
-    close()
-    return out
+    if current:
+        yield current, fields
+
+
+def repo_overrides(root: str, stack: str) -> dict:
+    """Rule ids the repo switched off in .orchid/conventions/<stack>.md, with reasons.
+
+    A block counts only with both 'override: global' and a non-empty 'reason:'.
+    """
+    return {heading: f["reason"] for heading, f in _repo_blocks(root, stack)
+            if ID_RE.match(heading) and f.get("override") == "global" and f.get("reason")}
+
+
+def repo_legacy(root: str, stack: str) -> str:
+    """The reason the repo gave for reporting old violations as standing, or ''.
+
+    Set by a '## legacy' block with both 'report: standing' and a non-empty 'reason:'.
+    """
+    return next((f["reason"] for heading, f in _repo_blocks(root, stack)
+                 if heading == "legacy" and f.get("report") == "standing" and f.get("reason")), "")
 
 
 # ------------------------------------------------------------------ state

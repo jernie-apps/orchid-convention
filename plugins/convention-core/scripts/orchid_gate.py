@@ -9,7 +9,7 @@ a seal. Otherwise it blocks the end of the turn with the exact commands that
 scan and seal it. Outcomes for a sealed change set:
 
   clean       pass silently
-  standing    pass; a full-repo rule is broken outside this change, said once
+  standing    pass; code this change did not write breaks a rule, said once
   violations  block until fixed and rescanned
 
 Loop discipline: while a scan of this exact hash is in progress the gate
@@ -97,8 +97,20 @@ def instructions(session, digest, files) -> str:
     return (f"The convention scan has not sealed this change set (hash {digest}, {len(files)} file(s)):\n{shown}\n\n"
             "Spawn the convention-core scanner agent (or follow the convention-detect skill yourself) with "
             f"these commands, run from the repository:\n  {cmd} begin\n  {cmd} rules\n  {cmd} sweep\n"
+            f"  {cmd} before <file>\n"
             f"  {cmd} seal --findings <findings.json>\n"
             "The scanner reports and never edits code. Then stop again.")
+
+
+def same_work(repo, source) -> bool:
+    """Whether this SessionStart goes on with work that already has a baseline.
+
+    A compaction happens in the middle of a turn. A new baseline there would
+    take everything written so far for code that was there before.
+    """
+    if repo.baseline is None:
+        return False
+    return source == "compact" or (source == "resume" and repo.baseline.get("head") == scan.head(repo.root))
 
 
 def gate(payload) -> dict:
@@ -166,8 +178,8 @@ def gate(payload) -> dict:
         elif seal.get("verdict") == "standing":
             if repo.state.once(session, f"standing:{digest}"):
                 n = sum(1 for f in seal.get("findings", []) if f.get("bucket") == "standing")
-                messages.append(f"Convention scan: clean for this change; {n} standing finding(s) in files it "
-                                "does not touch (full-repo rules). Reported, not blocking.")
+                messages.append(f"Convention scan: clean for this change; {n} standing finding(s) in code it "
+                                "did not write. Reported, not blocking.")
     if messages:
         out["systemMessage"] = "Orchid convention gate:\n" + "\n".join("- " + m for m in messages)
     return out
@@ -184,7 +196,8 @@ def main(argv) -> int:
             session = str(payload.get("session_id") or "no-session")
             try:
                 repo = scan.Repo(str(payload.get("cwd") or os.getcwd()), session)
-                repo.record_baseline()
+                if not same_work(repo, payload.get("source")):
+                    repo.record_baseline()
             except scan.ScanError:
                 pass
             return 0

@@ -105,7 +105,8 @@ class GateTest(unittest.TestCase):
 
     def seal(self, findings, session="s1", check=True):
         f = self.tmp / "findings.json"
-        f.write_text(json.dumps({"findings": findings}))
+        digest = self.scan("begin", session=session).stdout.strip()
+        f.write_text(json.dumps({"hash": digest, "findings": findings}))
         return self.scan("seal", "--findings", str(f), session=session, check=check)
 
     def test_change_set_respects_baseline_and_coverage(self):
@@ -211,6 +212,537 @@ class GateTest(unittest.TestCase):
         self.put("src/a.demo", "Foo\nSECRET=1\n")
         findings = json.loads(self.scan("sweep").stdout)["findings"]
         self.assertEqual([f["rule"] for f in findings], ["demo-security-001"])
+
+    def legacy(self, text="## legacy\nreport: standing\nreason: old code is being migrated\n"):
+        conv = self.repo / ".orchid" / "conventions"
+        conv.mkdir(parents=True, exist_ok=True)
+        (conv / "demo.md").write_text(text)
+
+    def commit_then_start(self, **files):
+        for name, text in files.items():
+            self.put(f"src/{name}.demo", text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old code")
+        self.hook("baseline", event="SessionStart")
+
+    def buckets(self):
+        findings = json.loads(self.scan("sweep").stdout)["findings"]
+        return [(f["rule"], f["file"], f["line"], f["bucket"]) for f in findings]
+
+    def test_old_violations_block_without_the_legacy_setting(self):
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nfine\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
+
+    def test_legacy_reports_old_violations_in_a_touched_file_as_standing(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "added above\nlet Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 2, "standing")])
+        self.assertEqual(json.loads(self.seal([]).stdout)["verdict"], "standing")
+        out = self.hook("gate")
+        self.assertNotIn("decision", out)
+        self.assertIn("1 standing finding", out["systemMessage"])
+
+    def test_legacy_still_blocks_new_violations(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nlet Foo = 2\n")
+        self.put("src/b.demo", "let Foo = 3\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "standing"),
+                                          ("demo-naming-001", "src/a.demo", 2, "violation"),
+                                          ("demo-naming-001", "src/b.demo", 1, "violation")])
+
+    def test_legacy_a_copy_of_an_old_violation_is_new(self):
+        self.legacy()
+        self.commit_then_start(a="fine\nlet Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nfine\nlet Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation"),
+                                          ("demo-naming-001", "src/a.demo", 3, "standing")])
+
+    def test_legacy_follows_code_that_moves_to_another_file(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\nfine\n")
+        (self.repo / "src/a.demo").unlink()
+        self.put("src/moved.demo", "\tlet Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/moved.demo", 1, "standing")])
+
+    def test_legacy_does_not_cover_a_line_that_was_fine_where_it_was(self):
+        path = self.tmp / "packs" / "convention-demo" / "rules" / "demo-naming-001.md"
+        path.write_text(path.read_text().replace('file_glob: "**/*.demo"',
+                                                 'file_glob: "**/*.demo"\n  exclude_glob: "**/ok/**"'))
+        self.legacy()
+        self.put("src/ok/a.demo", "let Foo = 1\n")
+        self.commit_then_start()
+        (self.repo / "src/ok/a.demo").unlink()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
+
+    def test_legacy_never_covers_a_non_overridable_rule(self):
+        self.legacy()
+        self.commit_then_start(a="SECRET=abc\n")
+        self.put("src/a.demo", "SECRET=abc\nfine\n")
+        self.assertEqual(self.buckets(), [("demo-security-001", "src/a.demo", 1, "violation")])
+
+    judged = {"bucket": "violation", "rule": "demo-structure-001", "file": "src/a.demo", "evidence": "two types"}
+
+    def test_legacy_judged_findings_on_old_lines_are_standing_when_the_scanner_says_old(self):
+        self.legacy()
+        self.commit_then_start(a="old type\n")
+        self.put("src/a.demo", "old type\nnew type\n")
+        for extra, verdict in (({"line": 1, "old": True}, "standing"),
+                               # The line is old, but something else in the change may have made it wrong.
+                               ({"line": 1}, "violations"), ({"line": 1, "old": False}, "violations"),
+                               ({"line": 2, "old": True}, "violations"), ({"old": True}, "violations"),
+                               ({"line": 1, "old": True, "rule": "demo-security-001"}, "violations")):
+            out = json.loads(self.seal([dict(self.judged, **extra)]).stdout)
+            self.assertEqual(out["verdict"], verdict, extra)
+
+    def test_old_means_nothing_without_the_legacy_setting(self):
+        self.commit_then_start(a="old type\n")
+        self.put("src/a.demo", "old type\nnew type\n")
+        out = json.loads(self.seal([dict(self.judged, line=1, old=True)]).stdout)
+        self.assertEqual(out["verdict"], "violations")
+
+    def test_seal_rejects_a_line_outside_the_file(self):
+        self.commit_then_start(a="one\n")
+        self.put("src/a.demo", "one\ntwo\n")
+        for line in (0, 3, 999, "2", True):
+            out = self.seal([dict(self.judged, line=line)], check=False)
+            self.assertEqual(out.returncode, 1, line)
+            self.assertIn("line", out.stderr)
+
+    def test_seal_rejects_standing_for_a_file_in_the_change_set(self):
+        self.commit_then_start(a="one\n")
+        self.put("src/a.demo", "one\ntwo\n")
+        out = self.seal([dict(self.judged, bucket="standing", line=1)], check=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("in this change set", out.stderr)
+
+    def test_legacy_finds_added_lines_when_git_shows_no_text_diff(self):
+        self.legacy()
+        (self.repo / ".gitattributes").write_text("*.demo -diff\n")
+        self.commit_then_start(a="old type\n", b="old\0type\n")
+        self.put("src/a.demo", "old type\nnew type\n")
+        self.put("src/b.demo", "old\0type\nnew type\n")
+        for name in ("a", "b"):
+            found = dict(self.judged, file=f"src/{name}.demo", line=2, old=True)
+            self.assertEqual(json.loads(self.seal([found]).stdout)["verdict"], "violations", name)
+
+    def test_legacy_reads_files_that_are_not_utf_8(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        (self.repo / "src/a.demo").write_bytes(b"let Foo = 1\nlet x = \"\xff\"\n")
+        self.assertEqual(json.loads(self.seal([]).stdout)["verdict"], "standing")
+
+    def test_legacy_a_copy_from_a_file_that_was_already_dirty_is_new(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old code")
+        self.put("src/a.demo", "let Foo = 1\nunrelated\n")
+        self.hook("baseline", event="SessionStart")
+        self.put("src/b.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "violation")])
+
+    def test_legacy_compares_with_the_session_start_not_the_last_commit(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.put("src/gone.demo", "let Foo = 3\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old code")
+        self.put("src/a.demo", "let Foo = 2\n")
+        (self.repo / "src/gone.demo").unlink()
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "let Foo = 2\nlet Foo = 1\nlet Foo = 3\n")
+        self.assertEqual([b[2:] for b in self.buckets()], [(1, "standing"), (2, "violation"), (3, "violation")])
+        self.assertEqual(self.scan("before", "src/a.demo").stdout, "let Foo = 2\n")
+
+    def test_legacy_follows_a_staged_rename(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.git("mv", "src/a.demo", "src/b.demo")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "standing")])
+
+    def test_removing_the_legacy_setting_ends_a_standing_seal(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nfine\n")
+        self.seal([])
+        self.assertNotIn("decision", self.hook("gate"))
+        self.legacy("")
+        self.assertEqual(self.hook("gate")["decision"], "block")
+
+    def test_a_moved_violation_blocks_once_the_old_file_is_back(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        (self.repo / "src/a.demo").unlink()
+        self.put("src/b.demo", "let Foo = 1\n")
+        self.assertEqual(json.loads(self.seal([]).stdout)["verdict"], "standing")
+        self.assertNotIn("decision", self.hook("gate"))
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.assertEqual(self.hook("gate")["decision"], "block")
+
+    def test_legacy_tells_apart_lines_that_differ_in_one_invalid_byte(self):
+        self.legacy()
+        (self.repo / "src/a.demo").write_bytes(b'Foo("caf\xe9")\n')
+        self.commit_then_start()
+        (self.repo / "src/a.demo").write_bytes(b'Foo("caf\xe8")\n')
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
+        out = json.loads(self.seal([dict(self.judged, line=1, old=True)]).stdout)
+        self.assertEqual(out["counts"]["standing"], 0)
+        raw = subprocess.run([sys.executable, str(SCAN), "--session", "s1", "before", "src/a.demo"], cwd=self.repo,
+                             capture_output=True, env=self.env, timeout=60)
+        self.assertEqual(raw.stdout, b'Foo("caf\xe9")\n')
+
+    def test_seal_rejects_standing_for_a_path_git_does_not_print(self):
+        self.commit_then_start(a="one\n")
+        self.put("src/a.demo", "one\ntwo\n")
+        for path in ("./src/a.demo", "src/../src/a.demo", "src/A.demo", str(self.repo / "src/a.demo"), "src/none.demo"):
+            out = self.seal([dict(self.judged, bucket="standing", file=path, line=1)], check=False)
+            self.assertEqual(out.returncode, 1, path)
+        self.assertEqual(self.seal([dict(self.judged, bucket="standing", file="src/old.demo", line=1)]).returncode, 0)
+
+    def test_seal_rejects_a_line_outside_an_empty_or_unchanged_file(self):
+        self.legacy()
+        self.commit_then_start(a="one\n")
+        self.put("src/a.demo", "")
+        for found in (dict(self.judged, line=1, old=True),
+                      dict(self.judged, bucket="standing", file="src/old.demo", line=999)):
+            self.assertEqual(self.seal([found], check=False).returncode, 1, found)
+
+    def test_baseline_does_not_store_what_a_link_points_to(self):
+        outside = self.tmp / "outside.demo"
+        outside.write_text("private\n")
+        (self.repo / "src/link.demo").symlink_to(outside)
+        self.hook("baseline", event="SessionStart")
+        self.assertEqual(self.scan("before", "src/link.demo").stdout, "")
+
+    def test_baseline_does_not_store_what_is_behind_a_linked_folder(self):
+        self.put("src/sub/a.demo", "ours\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "folder")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "a.demo").write_text("private\n")
+        shutil.rmtree(self.repo / "src/sub")
+        (self.repo / "src/sub").symlink_to(outside)
+        self.hook("baseline", event="SessionStart")
+        self.assertEqual(self.scan("before", "src/sub/a.demo").stdout, "")
+
+    def test_legacy_follows_a_renamed_file_that_was_never_committed(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.hook("baseline", event="SessionStart")
+        (self.repo / "src/a.demo").rename(self.repo / "src/b.demo")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "standing")])
+        self.seal([])
+        self.assertNotIn("decision", self.hook("gate"))
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "violation")])
+        self.assertEqual(self.hook("gate")["decision"], "block")
+
+    def test_seal_takes_only_findings_made_for_this_code(self):
+        self.hook("baseline", event="SessionStart")
+        f = self.tmp / "scan.json"
+
+        def seal(data):
+            f.write_text(json.dumps(data))
+            return self.scan("seal", "--findings", str(f), check=False)
+
+        self.put("src/a.demo", "one\n")
+        first = self.scan("begin").stdout.strip()
+        self.put("src/a.demo", "one\ntwo\n")
+        second = self.scan("begin").stdout.strip()
+        # Two scans overlap in one session. The older one must not seal the newer code.
+        for data in ({"findings": []}, {"hash": first, "findings": []}):
+            out = seal(data)
+            self.assertEqual(out.returncode, 1, data)
+            self.assertIn("hash", out.stderr)
+        found = dict(self.judged, line=2)
+        self.assertEqual(json.loads(seal({"hash": second, "findings": [found]}).stdout)["verdict"], "violations")
+
+    def test_a_standing_seal_does_not_outlive_the_fix(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nfine\n")
+        self.seal([])
+        self.put("src/a.demo", "fine\n")
+        self.git("commit", "-qam", "fixed")
+        self.hook("baseline", event="SessionStart", session="s2")
+        self.put("src/a.demo", "let Foo = 1\nfine\n")
+        self.assertEqual(self.hook("gate", session="s2")["decision"], "block")
+
+    def test_removing_an_override_ends_a_clean_seal(self):
+        self.legacy("## demo-naming-001\noverride: global\nreason: test\n")
+        self.commit_then_start()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.seal([])
+        self.assertNotIn("decision", self.hook("gate"))
+        self.legacy("")
+        self.assertEqual(self.hook("gate")["decision"], "block")
+
+    def test_a_compaction_does_not_make_new_code_old(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nlet Foo = 2\n")
+        self.hook("baseline", event="SessionStart", source="compact")
+        self.assertEqual(self.hook("gate")["decision"], "block")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "standing"),
+                                          ("demo-naming-001", "src/a.demo", 2, "violation")])
+        self.git("commit", "-qam", "work")
+        self.hook("baseline", event="SessionStart", source="compact")
+        self.assertEqual(self.buckets()[1][3], "violation")
+
+    def test_a_resumed_session_starts_again_only_when_the_commit_moved(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.hook("baseline", event="SessionStart", source="resume")
+        self.assertEqual(self.scan("list").stdout.split(), ["src/a.demo"])
+        self.git("add", "-A")
+        self.git("commit", "-qm", "work")
+        self.hook("baseline", event="SessionStart", source="resume")
+        self.assertEqual(self.scan("list").stdout, "")
+
+    def test_a_compaction_without_a_baseline_records_one(self):
+        self.hook("baseline", event="SessionStart", source="compact")
+        self.put("src/a.demo", "x\n")
+        self.assertNotIn("systemMessage", self.hook("gate"))
+
+    def test_baseline_does_not_store_what_is_in_a_submodule(self):
+        self.put("src/module/a.demo", "ours\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "folder")
+        self.git("rm", "-rq", "src/module")
+        child = self.repo / "src" / "module"
+        self.put("src/module/a.demo", "of the submodule\n")
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "child"]):
+            subprocess.run(["git", "-C", str(child)] + args, check=True, capture_output=True)
+        self.git("add", "src/module")
+        self.hook("baseline", event="SessionStart")
+        self.assertEqual(self.scan("before", "src/module/a.demo").stdout, "")
+
+    def test_a_rename_that_only_changes_capitals_is_one_file(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.git("mv", "src/a.demo", "src/A.demo")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/A.demo", 1, "standing")])
+        self.assertEqual(self.scan("list").stdout.split(), ["src/A.demo"])
+
+    def test_a_rename_that_only_changes_capitals_of_an_untracked_file(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.hook("baseline", event="SessionStart")
+        (self.repo / "src/a.demo").rename(self.repo / "src/A.demo")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/A.demo", 1, "standing")])
+
+    def test_sweep_reads_lines_with_control_characters(self):
+        self.legacy()
+        self.commit_then_start(a="x\0y\nlet Foo = 1\n")
+        self.put("src/a.demo", "xy\nlet Foo = 1\n")
+        self.put("src/b.demo", "x\0y\nlet Foo = \"\f12\"\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 2, "standing"),
+                                          ("demo-naming-001", "src/b.demo", 2, "violation")])
+
+    def test_hash_covers_the_file_as_it_is_on_disk(self):
+        (self.repo / ".gitattributes").write_text("*.demo ident\n")
+        self.commit_then_start(a="x\n")
+        self.put("src/a.demo", "$Id: one $\n")
+        first = self.scan("hash").stdout
+        self.put("src/a.demo", "$Id: two $\n")
+        self.assertNotEqual(self.scan("hash").stdout, first)
+        self.hook("baseline", event="SessionStart", session="s2")
+        self.assertEqual(self.scan("before", "src/a.demo", session="s2").stdout, "$Id: two $\n")
+
+    def test_a_refused_seal_does_not_keep_the_gate_quiet(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        self.scan("begin")
+        self.assertEqual(self.hook("gate"), {})
+        f = self.tmp / "old.json"
+        for text in ('{"findings": []}', "not json"):
+            self.scan("begin")
+            f.write_text(text)
+            self.assertEqual(self.scan("seal", "--findings", str(f), check=False).returncode, 1)
+            self.assertEqual(self.hook("gate")["decision"], "block", text)
+
+    def test_legacy_follows_code_out_of_a_file_that_is_then_restored(self):
+        self.legacy()
+        self.commit_then_start(a="fine\n", c="let Foo = 2\n")
+        self.put("src/a.demo", "fine\nlet Foo = 1\n")
+        self.put("src/c.demo", "let Foo = 2\nmore\n")
+        self.hook("baseline", event="SessionStart")
+        self.git("checkout", "--", "src/a.demo", "src/c.demo")
+        self.put("src/b.demo", "let Foo = 1\nlet Foo = 2\n")
+        # Foo = 1 moved here. Foo = 2 is still in c, so this one is a copy.
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "standing"),
+                                          ("demo-naming-001", "src/b.demo", 2, "violation")])
+        self.seal([])
+        self.put("src/a.demo", "fine\nlet Foo = 1\n")
+        self.assertEqual(json.loads(self.scan("status").stdout)["seal"], None)
+
+    def test_the_name_a_link_points_to_is_not_old_code(self):
+        self.legacy()
+        (self.repo / "src/a.demo").symlink_to("let Foo = 1")
+        self.commit_then_start()
+        (self.repo / "src/a.demo").unlink()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
+
+    def test_before_takes_only_the_path_git_prints(self):
+        self.commit_then_start(a="one\n")
+        self.assertEqual(self.scan("before", "src/a.demo").stdout, "one\n")
+        self.assertEqual(self.scan("before", "./src/a.demo", check=False).returncode, 1)
+
+    def test_seal_rejects_standing_for_a_deleted_file(self):
+        self.commit_then_start(a="one\n", b="two\n")
+        (self.repo / "src/b.demo").unlink()
+        self.put("src/a.demo", "")
+        found = dict(self.judged, bucket="standing", file="src/b.demo", line=999)
+        self.assertEqual(self.seal([found], check=False).returncode, 1)
+
+    def test_the_gate_prints_the_command_that_shows_old_code(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        self.assertIn("--session s1 before <file>", self.hook("gate")["reason"])
+
+    def test_a_file_that_git_now_ignores_is_still_there(self):
+        self.legacy()
+        self.commit_then_start(**{"a": "let Foo = 1\n", "caf\u00e9": "x\n"})
+        self.put(".gitignore", "a.demo\ncaf*\n")
+        self.git("rm", "-q", "--cached", "src/a.demo", "src/caf\u00e9.demo")
+        self.put("src/b.demo", "let Foo = 1\n")
+        self.put("src/caf\u00e9.demo", "SECRET=1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "standing"),
+                                          ("demo-naming-001", "src/b.demo", 1, "violation"),
+                                          ("demo-security-001", "src/caf\u00e9.demo", 1, "violation")])
+
+    def test_a_file_ignored_since_the_session_started_is_still_there(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.hook("baseline", event="SessionStart")
+        self.put(".gitignore", "a.demo\n")
+        self.put("src/b.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "violation")])
+
+    def test_a_refused_seal_asks_again_also_when_the_code_goes_back(self):
+        self.hook("baseline", event="SessionStart")
+        f = self.tmp / "old.json"
+        self.put("src/a.demo", "one\n")
+        f.write_text(json.dumps({"hash": self.scan("begin").stdout.strip(), "findings": []}))
+        self.put("src/a.demo", "two\n")
+        self.assertEqual(self.scan("seal", "--findings", str(f), check=False).returncode, 1)
+        self.put("src/a.demo", "one\n")
+        self.assertEqual(self.hook("gate")["decision"], "block")
+        self.scan("begin")
+        self.assertEqual(self.scan("seal", check=False).returncode, 1)
+        self.assertEqual(self.hook("gate")["decision"], "block")
+
+    def test_a_refused_seal_leaves_the_scan_of_another_session_alone(self):
+        for session in ("s1", "s2"):
+            self.hook("baseline", event="SessionStart", session=session)
+        self.put("src/a.demo", "one\n")
+        self.scan("begin", session="s2")
+        f = self.tmp / "bad.json"
+        f.write_text("not json")
+        self.assertEqual(self.scan("seal", "--findings", str(f), check=False).returncode, 1)
+        self.assertEqual(self.hook("gate", session="s2"), {})
+
+    def test_seal_rejects_standing_under_the_old_capitals(self):
+        self.commit_then_start(a="one\n")
+        self.git("mv", "src/a.demo", "src/A.demo")
+        found = dict(self.judged, bucket="standing", line=1)
+        self.assertEqual(self.seal([found], check=False).returncode, 1)
+
+    def test_legacy_restoring_one_file_leaves_the_others_old(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.put("src/b.demo", "let Foo = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old code")
+        self.put("src/a.demo", "fine\n")
+        self.hook("baseline", event="SessionStart")
+        self.put("src/b.demo", "let Foo = 1\nfine\n")
+        self.git("checkout", "--", "src/a.demo")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "standing")])
+
+    def folder_in_other_capitals(self):
+        """Leave the folder as Src on disk while git goes on calling it src."""
+        if not (self.repo / "SRC").exists():
+            self.skipTest("this file system tells capitals apart")
+        (self.repo / "src").rename(self.repo / "moving")
+        (self.repo / "moving").rename(self.repo / "Src")
+
+    def test_a_copy_is_new_when_the_folder_has_other_capitals_on_disk(self):
+        self.legacy()
+        self.commit_then_start(a="let Foo = 1\n")
+        self.folder_in_other_capitals()
+        self.put("Src/a.demo", "let Foo = 1\nmore\n")
+        self.hook("baseline", event="SessionStart")
+        self.git("checkout", "--", "src/a.demo")
+        self.put("other/b.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "other/b.demo", 1, "violation")])
+
+    def test_an_ignored_file_is_still_there_when_the_folder_has_other_capitals_on_disk(self):
+        self.commit_then_start(a="x\n")
+        self.folder_in_other_capitals()
+        self.put(".gitignore", "a.demo\n")
+        self.git("rm", "-q", "--cached", "src/a.demo")
+        self.put("Src/a.demo", "SECRET=1\n")
+        self.assertEqual(self.buckets(), [("demo-security-001", "src/a.demo", 1, "violation")])
+
+    def slow_seal(self, call, *session, meanwhile="pass"):
+        """seal, with the first git command that has call in it running out of time."""
+        code = ("import os, subprocess, sys; sys.path.insert(0, sys.argv[1]); import orchid_scan as s\n"
+                "run, slow = subprocess.run, [sys.argv[2]]\n"
+                "def once(cmd, *a, **k):\n"
+                "    if slow and slow[0] in cmd:\n"
+                "        slow.clear()\n"
+                f"        {meanwhile}\n"
+                "        raise subprocess.TimeoutExpired(cmd, 5)\n"
+                "    return run(cmd, *a, **k)\n"
+                "subprocess.run = once; code = s.main(sys.argv[3:] + ['seal', '--findings', 'none'])\n"
+                "assert not slow; sys.exit(code)")
+        return subprocess.run([sys.executable, "-c", code, str(SCAN.parent), call, *session], cwd=self.repo,
+                              env=self.env, capture_output=True, text=True, timeout=60)
+
+    def scanning(self):
+        return json.loads((self.repo / ".git" / "orchid-convention" / "scanning.json").read_text())
+
+    def test_a_seal_that_runs_out_of_time_does_not_keep_the_gate_quiet(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        for call, code in (("--show-toplevel", 2), ("--absolute-git-dir", 1), ("diff", 2)):
+            self.scan("begin")
+            out = self.slow_seal(call, "--session", "s1")
+            self.assertEqual(out.returncode, code, out.stderr)
+            self.assertNotIn("Traceback", out.stderr, call)
+            self.assertEqual(self.scanning(), {}, call)
+
+    def test_a_failed_seal_without_a_session_ends_the_scan_it_was_for(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "x\n")
+        self.scan("begin")
+        baselines = self.repo / ".git" / "orchid-convention" / "baselines"
+        newer = f"open({str(baselines / 's2.json')!r}, 'w').write('{{}}'); os.utime({str(baselines / 's1.json')!r}, (1, 1))"
+        self.assertEqual(self.slow_seal("diff", meanwhile=newer).returncode, 2)
+        self.assertEqual(self.scanning(), {})
+
+    def test_a_failed_seal_before_any_session_ends_the_scan_it_was_for(self):
+        self.put("src/a.demo", "x\n")
+        subprocess.run([sys.executable, str(SCAN), "begin"], cwd=self.repo, env=self.env, check=True, capture_output=True)
+        self.assertEqual(self.scanning()["session"], "")
+        folder = str(self.repo / ".git" / "orchid-convention" / "baselines")
+        newer = f"os.makedirs({folder!r}, exist_ok=True); open({folder + '/s2.json'!r}, 'w').write('{{}}')"
+        self.assertEqual(self.slow_seal("diff", meanwhile=newer).returncode, 2)
+        self.assertEqual(self.scanning(), {})
+
+    def test_legacy_needs_a_reason(self):
+        self.legacy("## legacy\nreport: standing\n")
+        self.commit_then_start(a="let Foo = 1\n")
+        self.put("src/a.demo", "let Foo = 1\nfine\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
 
     def test_rules_lists_only_judgement_rules(self):
         self.hook("baseline", event="SessionStart")
