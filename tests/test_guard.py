@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -31,6 +32,8 @@ GUARD = {"stack": "demo", "rules": [
      "severity": "block", "overridable": False, "message": "No hardcoded secrets."},
     {"id": "demo-layering-001", "pattern": "^import UI", "file_glob": "**/Domain/**/*.demo",
      "severity": "block", "overridable": True, "message": "Domain must not import UI."},
+    {"id": "demo-concurrency-001", "pattern": "unchecked", "exclude_pattern": "SAFETY:", "file_glob": "**/*.demo",
+     "severity": "block", "overridable": True, "message": "Say why this is safe."},
     {"id": "demo-style-001", "pattern": "TODO", "file_glob": "**/*.demo",
      "severity": "warn", "overridable": True, "message": "Track TODOs in the issue tracker."},
 ]}
@@ -41,7 +44,7 @@ def git(cwd, *args):
     subprocess.run(["git", "-C", str(cwd)] + list(args), check=True, capture_output=True)
 
 
-class GuardTest(unittest.TestCase):
+class GuardHarness(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="orchid-guard-"))
         self.pack = self.tmp / "packs" / "convention-demo"
@@ -58,9 +61,9 @@ class GuardTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_hook(self, payload, env=None):
+    def run_hook(self, payload, env=None, timeout=60):
         proc = subprocess.run([BASH, str(HOOK), "guard"], input=json.dumps(payload), capture_output=True,
-                              text=True, env=env or self.env, timeout=60)
+                              text=True, env=env or self.env, timeout=timeout)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout) if proc.stdout.strip() else {}
 
@@ -84,6 +87,8 @@ class GuardTest(unittest.TestCase):
         h = out.get("hookSpecificOutput", {})
         return h.get("permissionDecisionReason") or h.get("additionalContext") or ""
 
+
+class GuardTest(GuardHarness):
     def test_a_marker_on_the_line_above_excludes_one_line(self):
         self.assertEqual(self.write("a.demo", "// allow-next: naming\nlet Foo = 1\n"), {})
         out = self.write("a.demo", "// allow-next: naming\nlet Foo = 1\nlet Foo = 2\n")
@@ -255,6 +260,222 @@ class GuardTest(unittest.TestCase):
                              capture_output=True, text=True, env=self.env)
         self.assertEqual(run.returncode, 1, run.stdout)
         self.assertIn("missing ['demo-naming-001']", run.stdout)
+
+
+class LegacyTest(GuardHarness):
+    """Edits of old code, in a repo that reports old violations as standing."""
+
+    def setUp(self):
+        super().setUp()
+        conv = self.repo / ".orchid" / "conventions"
+        conv.mkdir(parents=True)
+        (conv / "demo.md").write_text("## legacy\nreport: standing\nreason: moving to stores\n")
+        (self.repo / "src").mkdir()
+        self.old = "let a = 1\nlet x = Foo()\nlet b = 2\n"
+        (self.repo / "src" / "a.demo").write_text(self.old)
+
+    def edit(self, old, new, session_id="s1", **extra):
+        return self.run_hook({"session_id": session_id, "cwd": str(self.repo), "hook_event_name": "PreToolUse",
+                              "tool_name": "Edit", "tool_input": dict(
+                                  {"file_path": str(self.repo / "src/a.demo"), "old_string": old, "new_string": new},
+                                  **extra)})
+
+    def patch(self, body, session="s1"):
+        return self.send_patch(f"*** Update File: src/a.demo\n@@\n{body}", session)
+
+    def send_patch(self, body, session="s1", timeout=60):
+        text = f"*** Begin Patch\n{body}*** End Patch"
+        return self.run_hook({"session_id": session, "cwd": str(self.repo), "hook_event_name": "PreToolUse",
+                              "tool_name": "apply_patch", "tool_input": {"command": text}}, timeout=timeout)
+
+    def test_an_edit_around_an_old_violation_passes(self):
+        self.assertEqual(self.edit("let a = 1\nlet x = Foo()\n", "let a = 9\n\tlet x = Foo()\n"), {})
+        self.assertEqual(self.write("src/a.demo", self.old.replace("b = 2", "b = 3")), {})
+        self.assertEqual(self.patch("-let x = Foo()\n+let a = 9\n+let x = Foo()\n"), {})
+        out = self.run_hook({"session_id": "s1", "cwd": str(self.repo), "hook_event_name": "PreToolUse",
+                             "tool_name": "MultiEdit", "tool_input": {
+                                 "file_path": str(self.repo / "src/a.demo"),
+                                 "edits": [{"old_string": "let a = 1", "new_string": "let a = 2"},
+                                           {"old_string": "let x = Foo()", "new_string": "let x = Foo()\nlet c = 3"}]}})
+        self.assertEqual(out, {})
+
+    def test_a_new_violation_is_denied(self):
+        self.assertEqual(self.decision(self.edit("let b = 2\n", "let b = Foo()\n")), "deny")
+        self.assertEqual(self.decision(self.write("src/a.demo", self.old + "let y = Foo()\n")), "deny")
+        # The third attempt in a session asks the human instead.
+        self.assertEqual(self.decision(self.patch("+let y = Foo()\n")), "ask")
+        self.assertEqual(self.decision(self.write("src/new.demo", "let x = Foo()\n")), "deny")
+
+    def test_a_copy_of_an_old_violation_is_denied(self):
+        self.assertEqual(self.decision(self.edit("let x = Foo()\n", "let x = Foo()\nlet x = Foo()\n")), "deny")
+
+    def test_replace_all_counts_each_place(self):
+        old = "let x = Foo()\n"
+        (self.repo / "src" / "a.demo").write_text(old * 2)
+        self.assertEqual(self.edit(old, "// note\n" + old, replace_all=True), {})
+
+    def put(self, rel, text):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_a_line_that_was_allowed_before_is_not_an_old_violation(self):
+        old = "class A: unchecked {}"
+        self.put("src/a.demo", old + " // SAFETY: a lock guards it\n")
+        out = self.edit(old, old + "\n")
+        self.assertEqual(self.decision(out), "deny")
+        self.assertIn("demo-concurrency-001 (line 1)", self.reason(out))
+        marker = "// allow-next: naming\n"
+        self.put("src/a.demo", marker + "let x = Foo()\n")
+        self.assertEqual(self.decision(self.edit(marker + "let x = Foo()", "let x = Foo()")), "deny")
+        self.assertEqual(self.decision(self.edit(marker, "", session_id="s2")), "deny")
+        self.assertEqual(self.decision(self.patch(f"-{marker} let x = Foo()\n", session="s3")), "deny")
+
+    def test_a_line_that_breaks_a_rule_only_in_its_new_folder_is_denied(self):
+        self.put("UI/v.demo", "import UIKit\nlet x = Foo()\n")
+        body = "@@\n-import UIKit\n+import UIKit\n let x = Foo()\n"
+        text = f"*** Begin Patch\n*** Update File: UI/v.demo\n*** Move to: %s/v.demo\n{body}*** End Patch"
+        send = lambda folder: self.run_hook({
+            "session_id": "s1", "cwd": str(self.repo), "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+            "tool_input": {"command": text % folder}})
+        self.assertEqual(send("Other"), {})
+        out = send("Domain")
+        self.assertEqual(self.decision(out), "deny")
+        self.assertNotIn("demo-naming-001", self.reason(out))
+
+    def swift(self):
+        self.env["ORCHID_PACKS"] = str(REPO / "plugins" / "convention-swift")
+        self.put(".orchid/conventions/swift.md", "## legacy\nreport: standing\nreason: migration\n")
+
+    def test_patch_updates_see_the_previous_update(self):
+        self.swift()
+        marker = "// swiftlint:disable:next no_shared_singleton"
+        self.put("a.swift", marker + "\nlet x = 0\n")
+        out = self.send_patch(f"*** Update File: a.swift\n@@\n-{marker}\n let x = 0\n"
+                              "*** Update File: ./a.swift\n@@\n-let x = 0\n+let x = Foo.shared\n")
+        self.assertEqual(self.decision(out), "deny")
+
+    def test_patch_updates_see_adds_moves_and_deletes(self):
+        update = "*** Update File: b.demo\n@@\n-x\n+Foo()\n"
+        self.assertEqual(self.send_patch("*** Add File: b.demo\n+// allow-next: naming\n+x\n" + update), {})
+        self.put("a.demo", "// allow-next: naming\nx\n")
+        self.assertEqual(self.send_patch("*** Update File: a.demo\n*** Move to: b.demo\n@@\n x\n" + update), {})
+        self.put("b.demo", "Foo()\n")
+        out = self.send_patch("*** Delete File: b.demo\n*** Add File: b.demo\n+Foo()\n")
+        self.assertEqual(self.decision(out), "deny")
+
+    def test_patch_from_an_excluded_folder_has_no_old_hits(self):
+        self.swift()
+        self.put("Pods/a.swift", "print(1)\n")
+        out = self.send_patch("*** Update File: Pods/a.swift\n*** Move to: a.swift\n@@\n print(1)\n+// moved\n")
+        self.assertEqual(self.decision(out), "deny")
+
+    def test_patch_keeps_leading_pluses(self):
+        out = self.send_patch("*** Add File: a.demo\n+++i // Foo()\n")
+        self.assertEqual(self.decision(out), "deny")
+
+    def test_patch_large_addition_fits_the_hook_timeout(self):
+        self.swift()
+        body = "*** Update File: a.swift\n@@\n" + ("+// " + "x" * 70 + "\n") * 80000 + "+print(123)\n"
+        self.put("a.swift", "// existing\n")
+        self.assertEqual(self.decision(self.send_patch(body, timeout=10)), "deny")
+
+    def test_patch_invalid_bytes_are_distinct_from_the_replacement_character(self):
+        (self.repo / "src/a.demo").write_bytes(b"Foo() // \xff\n")
+        self.assertEqual(self.decision(self.write("src/a.demo", "Foo() // \ufffd\n")), "deny")
+        self.assertEqual(self.patch("+// new comment\n"), {})
+
+    def test_crlf_patch_cannot_bypass_the_guard(self):
+        patch = "*** Begin Patch\r\n*** Add File: a.demo\r\n+Foo()\r\n*** End Patch\r\n"
+        out = self.run_hook({"cwd": str(self.repo), "session_id": "s1", "tool_name": "apply_patch",
+                             "tool_input": {"input": patch}})
+        self.assertEqual(self.decision(out), "deny")
+
+    def test_a_patch_inside_the_text_of_a_write_is_only_text(self):
+        for newline in ("\n", "\r\n"):
+            example = newline.join(["let x = Foo()", 'let doc = """', "*** Begin Patch", "*** Add File: doc.txt", "+x",
+                                    "*** End Patch", '"""', ""])
+            with self.subTest(newline=newline):
+                for tool, text in (("Write", example), ("Edit", example), ("MultiEdit", [example])):
+                    self.assertEqual(self.decision(self.write("a.demo", text, f"{tool}{newline!r}", tool)), "deny")
+
+    def test_a_secret_that_moves_to_where_the_rule_applies_is_denied(self):
+        move = "*** Update File: src/Mock/a.demo\n*** Move to: src/a.demo\n@@\n secret = \"x\"\n+// moved\n"
+        self.put("src/Mock/a.demo", 'secret = "x"\n')
+        for settings in ("", "## legacy\nreport: standing\nreason: migration\n"):
+            with self.subTest(settings=settings):
+                self.put(".orchid/conventions/demo.md", settings)
+                out = self.send_patch(move)
+                self.assertEqual(self.decision(out), "deny")
+                self.assertIn("demo-security-001 (line 1)", self.reason(out))
+        self.assertEqual(self.send_patch(move.replace("to: src/a", "to: src/Mock/b"), session="s2"), {})
+
+    def test_many_small_hunks_fit_the_hook_timeout(self):
+        # About 540 KB: 60,000 one-line replacements, the last of which adds a violation.
+        self.put("src/a.demo", "a\n" * 60000)
+        body = "*** Update File: src/a.demo\n" + "@@\n-a\n+b\n" * 59999 + "@@\n-a\n+let x = Foo()\n"
+        started = time.monotonic()
+        self.assertEqual(self.decision(self.send_patch(body, timeout=20)), "deny")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_patch_line_endings_match_codex(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import orchid_common as oc
+        sys.path.pop(0)
+        # Each result is what `codex --codex-run-as-apply-patch` wrote: a line the patch keeps keeps its
+        # own line end, and every other line gets the end of the file's first line.
+        swap = "@@\n-a\n+b\n"
+        for before, body, after in (
+                (b"a", swap, "b\n"), (b"a\r\n", swap, "b\r\n"), (b"a\r\nc", swap, "b\r\nc\r\n"),
+                (b"a\r\nc\nd\n", swap, "b\r\nc\nd\n"), (b"a\nc\r\nd\r\n", swap, "b\nc\r\nd\r\n"),
+                (b"a\r\nc\nd\n", "@@\n-a\n+b\n+x\n c\n+y\n", "b\r\nx\r\nc\ny\r\nd\n"),
+                (b"a\nc\r\nd\r\n", "@@\n c\n-d\n+e\n+f\n", "a\nc\r\ne\nf\n"),
+                (b"a\r\nc\nd", "@@\n d\n+z\n", "a\r\nc\nd\r\nz\r\n"),
+                (b"a\nc\r\nd\n", "@@\n-c\n+q\n", "a\nq\nd\n"),
+                (b"a\r\nc\nd\n", "@@\n+top\n a\n", "top\r\na\r\nc\nd\n"),
+                (b"a\rb\nc\n", "@@\n c\n+y\n", "a\rb\nc\ny\r")):
+            with self.subTest(before=before, body=body):
+                (self.repo / "a.demo").write_bytes(before)
+                patch = "*** Begin Patch\n*** Update File: a.demo\n" + body + "*** End Patch"
+                w = oc.normalize({"cwd": str(self.repo), "tool_input": patch}).writes[0]
+                self.assertEqual(w.rewritten(), (before.decode(), after))
+
+    def test_a_patch_is_judged_where_codex_puts_it(self):
+        allowed = "func a() {\n// allow-next: naming\n  mark\n}\n"
+        self.put("src/a.demo", allowed + "func b() {\n  mark\n}\n")
+        section = "*** Update File: src/a.demo\n@@ func b() {\n+  let y = Foo()\n   mark\n"
+        self.assertEqual(self.decision(self.send_patch(section)), "deny")
+        self.assertEqual(self.send_patch(section.replace("b()", "a()")), {})
+        self.put("src/a.demo", allowed + "  mark\n")
+        end = "*** Update File: src/a.demo\n@@\n+  let y = Foo()\n   mark\n*** End of File\n"
+        self.assertEqual(self.decision(self.send_patch(end, session="s2")), "deny")
+        self.put("src/a.demo", "// allow-next: naming\n")
+        self.assertEqual(self.send_patch("*** Update File: src/a.demo\n@@\n+let y = Foo()\n", session="s3"), {})
+
+    def test_a_patch_with_other_spaces_or_quotes_still_finds_its_place(self):
+        for old, context in (("let a = 1  ", "let a = 1"), ("\tlet a = 1", "    let a = 1"),
+                             ("let a = \u201cb\u201d", 'let a = "b"')):
+            with self.subTest(old):
+                self.put("src/a.demo", f"{old}\nlet x = Foo()\n")
+                self.assertEqual(self.patch(f" {context}\n-let x = Foo()\n+    let x = Foo()\n"), {})
+
+    def test_an_edit_that_does_not_match_the_file_gets_the_strict_check(self):
+        self.assertEqual(self.decision(self.edit("not there\nlet x = Foo()\n", "let x = Foo()\n")), "deny")
+        self.assertEqual(self.decision(self.patch(" not there\n-let x = Foo()\n+let x = Foo()\n", session="s2")), "deny")
+        self.assertEqual(self.decision(self.edit(None, "let x = Foo()\n", session_id="s3")), "deny")
+
+    def test_a_write_to_something_that_is_not_a_file_does_not_wait_for_it(self):
+        os.mkfifo(self.repo / "src" / "p.demo")
+        self.assertEqual(self.decision(self.write("src/p.demo", "let x = Foo()\n")), "deny")
+
+    def test_security_ignores_the_setting(self):
+        line = 'secret = "abc"\n'
+        (self.repo / "src" / "a.demo").write_text(line)
+        self.assertEqual(self.decision(self.edit(line, "// note\n" + line)), "deny")
+
+    def test_without_the_setting_an_old_violation_in_the_edit_is_denied(self):
+        (self.repo / ".orchid" / "conventions" / "demo.md").unlink()
+        self.assertEqual(self.decision(self.edit("let a = 1\nlet x = Foo()\n", "let a = 9\nlet x = Foo()\n")), "deny")
 
 
 if __name__ == "__main__":

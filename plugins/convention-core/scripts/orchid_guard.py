@@ -17,12 +17,16 @@ Decision:
   * Warn-severity hits ride along as context and never block.
   * A repo override in .orchid/conventions/<stack>.md skips an overridable
     rule and is refused, with a note, for a non-overridable one.
+  * With a '## legacy' block there, the whole file is compared with how it was,
+    and only a violation that it did not have yet is a hit. Non-overridable
+    rules ignore the setting.
   * Anything the engine could not evaluate is reported, never read as a pass.
 
 Exit status is always 0; the decision is in the JSON on stdout.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import subprocess
@@ -38,7 +42,8 @@ STRIKES = "guard-strikes.json"
 
 def grep_lines(pattern: str, text: str, icase: bool):
     args = ["grep", "-a", "-n", "-E"] + (["-i"] if icase else []) + ["--", pattern]
-    proc = subprocess.run(args, input=text, capture_output=True, text=True, timeout=5)
+    proc = subprocess.run(args, input=text, capture_output=True,
+                          encoding="utf-8", errors="surrogateescape", timeout=5)
     if proc.returncode == 1:
         return set()
     if proc.returncode != 0:
@@ -46,27 +51,68 @@ def grep_lines(pattern: str, text: str, icase: bool):
     return {int(x.split(":", 1)[0]) for x in proc.stdout.split("\n") if x}
 
 
-def evaluate(pack, rel: str, text: str, overrides: dict, starts=frozenset()):
-    """Return (findings, notes) for one pack over one file's new text."""
+def rule_hits(rule, text: str, starts=frozenset()):
+    icase = "i" in rule.get("flags", "")
+    hits = grep_lines(rule["pattern"], text, icase)
+    if hits and rule.get("exclude_pattern"):
+        hits -= grep_lines(rule["exclude_pattern"], text, icase)
+    if hits and rule.get("exclude_previous_pattern"):
+        hits -= {n + 1 for n in grep_lines(rule["exclude_previous_pattern"], text, icase)} - starts
+    return hits
+
+
+def applies(rule, rel: str) -> bool:
+    return bool(oc.glob_match(rule["file_glob"], rel)
+                and not (rule.get("exclude_glob") and oc.glob_match(rule["exclude_glob"], rel)))
+
+
+def new_hits(rule, before: str, after: str, rel_before: str):
+    """The hits in a rewritten file that it did not have before, also not on another line.
+
+    Counted, so that a second copy of an old violation is new.
+    """
+    hits = rule_hits(rule, after)
+    if not hits or not rel_before or not applies(rule, rel_before):
+        return hits
+    lines = before.split("\n")
+    old = collections.Counter(lines[n - 1].strip() for n in rule_hits(rule, before))
+    lines, new = after.split("\n"), set()
+    for n in sorted(hits):
+        line = lines[n - 1].strip()
+        if old[line] > 0:
+            old[line] -= 1
+        else:
+            new.add(n)
+    return new
+
+
+def evaluate(pack, rel: str, write, overrides: dict, rel_before: str = "", legacy: bool = False):
+    """Return (findings, notes) for one pack over one file's new text.
+
+    rel_before is the path of the file before this write. legacy is set in a
+    repo that reports old violations as standing: then the whole file is compared.
+    """
     findings, notes = [], []
+    moved = rel_before != rel
+    rewritten = write.rewritten() if legacy or moved else None
+    if not pack.covers(rel_before):
+        rel_before = ""
     for rule in pack.guard_rules():
         rid = rule.get("id", "?")
         try:
-            if not oc.glob_match(rule["file_glob"], rel):
-                continue
-            if rule.get("exclude_glob") and oc.glob_match(rule["exclude_glob"], rel):
+            if not applies(rule, rel):
                 continue
             overridable = rule["overridable"]
             if not isinstance(overridable, bool):
                 raise KeyError("overridable")
             if rid in overrides and overridable:
                 continue
-            icase = "i" in rule.get("flags", "")
-            hits = grep_lines(rule["pattern"], text, icase)
-            if hits and rule.get("exclude_pattern"):
-                hits -= grep_lines(rule["exclude_pattern"], text, icase)
-            if hits and rule.get("exclude_previous_pattern"):
-                hits -= {n + 1 for n in grep_lines(rule["exclude_previous_pattern"], text, icase)} - starts
+            # The whole file is new to a rule that did not apply where it was before.
+            whole = bool(rewritten and (legacy and overridable or moved and not (rel_before and applies(rule, rel_before))))
+            if whole:
+                hits = new_hits(rule, *rewritten, rel_before)
+            else:
+                hits = rule_hits(rule, write.text, write.starts)
         except KeyError as e:
             notes.append(f"{rid}: guard.json entry lacks {e}; the rule was not checked")
             continue
@@ -83,6 +129,7 @@ def evaluate(pack, rel: str, text: str, overrides: dict, starts=frozenset()):
             "overridable": overridable,
             "message": rule.get("message", ""),
             "lines": sorted(hits),
+            "whole": write.whole or whole,
             "override_refused": refused,
         })
     return findings, notes
@@ -137,13 +184,14 @@ def decide(event):
         file_blocks = []
         for pack in covering:
             try:
-                found, n = evaluate(pack, rel, w.text, oc.repo_overrides(root, pack.stack), w.starts)
+                found, n = evaluate(pack, rel, w, oc.repo_overrides(root, pack.stack), oc.rel_to(w.source, root),
+                                    bool(oc.repo_legacy(root, pack.stack)))
             except (OSError, ValueError) as e:
                 notes.append(f"{pack.stack}: guard.json unreadable ({e}); no {pack.stack} rule was checked")
                 continue
             notes.extend(n)
             for f in found:
-                (file_blocks if f["severity"] == "block" else warns).append((rel, w.whole, f))
+                (file_blocks if f["severity"] == "block" else warns).append((rel, f["whole"], f))
         if file_blocks:
             blocks.extend(file_blocks)
             ids = sorted({f["id"] for _, _, f in file_blocks})

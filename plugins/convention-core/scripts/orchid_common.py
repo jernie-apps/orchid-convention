@@ -12,6 +12,7 @@ pack.json; its stack id decides which files it governs.
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import os
 import re
@@ -32,14 +33,132 @@ class Write:
     the inserted lines for an edit or patch hunk. whole is True when text is
     the entire file. starts holds the 1-based lines of text that do not follow
     the line before them in the file, because another edit or an unchanged line
-    lies between the two.
+    lies between the two. source is the file as it is now, which a patch can move
+    to path. edits are its (old text, new text, every) replacements, or for a
+    patch its (section line, old lines, new lines, at the end) hunks, where a
+    new line is a text, or the index of the old line that stays.
     """
 
-    def __init__(self, path: str, text: str, whole: bool, starts=()):
+    def __init__(self, path: str, text: str, whole: bool, starts=(), edits=(), source: str = ""):
         self.path = path
         self.text = text
         self.whole = whole
         self.starts = set(starts)
+        self.edits = list(edits)
+        self.source = source or path
+        self.previous = None
+        self.deleted = False
+
+    @functools.lru_cache(maxsize=32)
+    def rewritten(self):
+        """The whole file before and after this write, or None when that can't be told."""
+        before = ""
+        if self.previous is not None:
+            # A delete or move left the source path empty.
+            if not self.previous.deleted and self.previous.path == self.source:
+                prior = self.previous.rewritten()
+                if prior is None:
+                    return None
+                before = prior[1]
+        elif os.path.isfile(self.source):
+            try:
+                before = Path(self.source).read_bytes().decode("utf-8", "surrogateescape")
+            except OSError:
+                return None
+        elif os.path.lexists(self.source):
+            return None  # A pipe, for example. Reading it could wait forever.
+        if self.whole:
+            return before, self.text
+        after = _patched(before, self.edits) if self.edits and len(self.edits[0]) == 4 else _edited(before, self.edits)
+        return None if after is None else (before, after)
+
+
+def _edited(text: str, edits):
+    for old, new, every in edits:
+        if not isinstance(old, str) or not isinstance(new, str) or (old not in text if old else text):
+            return None
+        text = text.replace(old, new, -1 if every else 1) if old else new
+    return text if edits else None
+
+
+def _patched(text: str, hunks):
+    """The text after a patch, with each hunk where Codex puts it. A line the
+    patch keeps keeps its own line end, and every other line gets the end of the
+    file's first line, as Codex does."""
+    first = re.search(r"\r\n|\r|\n", text)
+    newline = first.group(0) if first else "\n"
+    rows = text.split("\n")
+    last = rows.pop()
+    rows = [row[:-1] + "\r\n" if row.endswith("\r") else row + "\n" for row in rows]
+    lines = [row[:-2] if row.endswith("\r\n") else row[:-1] for row in rows]
+    if last:
+        rows.append(last + newline)
+        lines.append(last)
+    views, at, changes = {}, 0, []
+    for section, old, new, end in hunks:
+        if section:
+            at = _seek(lines, views, [section], at)
+            if at is None:
+                return None
+            at += 1
+        if not old:
+            changes.append((len(lines), 0, new))
+            continue
+        found = _seek(lines, views, old, at, end)
+        if found is None and old[-1] == "":
+            # An empty line at the end of a hunk can stand for the end of the file.
+            old, new = old[:-1], ["" if line == len(old) - 1 else line for line in new]
+            new = new[:-1] if new and new[-1] == "" else new
+            found = _seek(lines, views, old, at, end)
+        if found is None:
+            return None
+        at, added = found, []
+        for line in new:
+            if isinstance(line, int):
+                changes.append((at, found + line - at, added))
+                at, added = found + line + 1, []
+            else:
+                added.append(line)
+        changes.append((at, found + len(old) - at, added))
+        at = found + len(old)
+    out, kept = [], 0
+    for found, count, new in sorted(changes, key=lambda change: change[0]):
+        out.extend(rows[kept:found])
+        out.extend(line + newline for line in new)
+        kept = max(kept, found + count)
+    return "".join(out + rows[kept:])
+
+
+_PLAIN = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"),
+                        **dict.fromkeys("\u2018\u2019\u201a\u201b", "'"),
+                        **dict.fromkeys("\u201c\u201d\u201e\u201f", '"'),
+                        **dict.fromkeys("\u00a0\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000", " ")})
+_LOOSER = (str, str.rstrip, str.strip, lambda line: line.strip().translate(_PLAIN))
+
+
+def _seek(lines, views, wanted, at, last=False):
+    """Where the wanted lines start, from line at on. Codex takes an exact match
+    first, then one with other spaces at the end, then at both ends, then with
+    other quotes and dashes. views keeps each loosened copy of lines, because a
+    patch can hold thousands of hunks."""
+    if not wanted:
+        return at
+    if last:
+        at = max(at, len(lines) - len(wanted))
+    for same in _LOOSER:
+        if same not in views:
+            views[same] = [same(line) for line in lines]
+        have, want = views[same], [same(line) for line in wanted]
+        i, stop = at, len(have) - len(want) + 1
+        while i < stop:
+            try:
+                i = have.index(want[0], i, stop)
+            except ValueError:
+                break
+            if have[i:i + len(want)] == want:
+                return i
+            i += 1
+    return None
 
 
 class Event:
@@ -64,39 +183,49 @@ def _strings(value):
 
 
 def parse_apply_patch(patch: str):
-    """Yield (path, added_text, whole) for each file an apply_patch body touches."""
-    path, added, whole, starts, gap = None, [], False, set(), False
-
-    def flush():
-        if path is not None:
-            return Write(path, "\n".join(added) + ("\n" if added else ""), whole, starts)
-        return None
-
-    out = []
+    """Keep deletes too, so later writes see an empty path."""
+    out, w, added, gap = [], None, [], False
     for line in patch.split("\n"):
+        if w and line.startswith("+"):
+            if gap:
+                w.starts.add(len(added) + 1)
+            gap = False
+            added.append(line[1:])
+            if not w.whole:
+                if not w.edits:
+                    w.edits.append(["", [], [], False])
+                w.edits[-1][2].append(added[-1])
+            continue
         m = re.match(r"^\*\*\* (Add|Update|Delete) File: (.+)$", line)
         if m:
-            w = flush()
-            if w:
-                out.append(w)
             kind, target = m.group(1), m.group(2).strip()
-            path, added, whole = (None if kind == "Delete" else target), [], kind == "Add"
-            starts, gap = set(), False
+            if added:
+                w.text = "\n".join(added) + "\n"
+            w, added, gap = Write(target, "", kind == "Add"), [], False
+            w.deleted = kind == "Delete"
+            out.append(w)
+            continue
+        if w is None:
             continue
         m = re.match(r"^\*\*\* Move to: (.+)$", line)
-        if m and path is not None:
-            path = m.group(1).strip()
+        if m:
+            w.path = m.group(1).strip()
             continue
-        if path is not None and line.startswith("+") and not line.startswith("+++"):
-            added.append(line[1:])
-            if gap:
-                starts.add(len(added))
-            gap = False
-        elif not line.startswith("-"):
+        if line.startswith("@@") or not w.edits:
+            w.edits.append([line[3:].rstrip() if line.startswith("@@ ") else "", [], [], False])
+        if line == "*** End of File":
+            w.edits[-1][3] = True
+        _, old, new, _ = w.edits[-1]
+        if line.startswith("-"):
+            old.append(line[1:])
+        elif not line.startswith(("@@", "***")):
+            new.append(len(old))
+            old.append(line[1:])
             gap = True
-    w = flush()
-    if w:
-        out.append(w)
+        else:
+            gap = True
+    if added:
+        w.text = "\n".join(added) + "\n"
     return out
 
 
@@ -110,19 +239,23 @@ def normalize(payload: dict) -> Event:
                   or payload.get("thread_id") or "no-session")
     name = str(payload.get("hook_event_name") or "")
     writes = []
-    patches = [m.group(0) for s in _strings(ti) for m in PATCH_RE.finditer(s)]
+    fp = ti.get("file_path") or ti.get("path")
+    # A write that names its file is that write, also when its text has a patch in it.
+    names_file = isinstance(fp, str) and fp and not {"content", "new_string", "edits"}.isdisjoint(ti)
+    patches = [] if names_file else [
+        m.group(0) for s in _strings(ti) for m in PATCH_RE.finditer(s.replace("\r\n", "\n"))]
     if patches:
         host = "codex"
         for p in patches:
             writes.extend(parse_apply_patch(p))
     else:
         host = "claude"
-        fp = ti.get("file_path") or ti.get("path")
         if isinstance(fp, str) and fp:
             if isinstance(ti.get("content"), str):
                 writes.append(Write(fp, ti["content"], True))
             elif isinstance(ti.get("new_string"), str):
-                writes.append(Write(fp, ti["new_string"], False))
+                writes.append(Write(fp, ti["new_string"], False,
+                                    edits=[(ti.get("old_string"), ti["new_string"], ti.get("replace_all") is True)]))
             elif isinstance(ti.get("edits"), list):
                 parts = [e.get("new_string", "") for e in ti["edits"] if isinstance(e, dict)]
                 parts = [p for p in parts if isinstance(p, str)]
@@ -130,13 +263,18 @@ def normalize(payload: dict) -> Event:
                 for p in parts:
                     starts.append(line)
                     line += p.count("\n") + 1
-                writes.append(Write(fp, "\n".join(parts), False, starts))
+                edits = [(e.get("old_string"), e.get("new_string"), e.get("replace_all") is True)
+                         for e in ti["edits"] if isinstance(e, dict)]
+                writes.append(Write(fp, "\n".join(parts), False, starts, edits))
             else:
                 writes.append(Write(fp, "", False))
+    previous = {}
     for w in writes:
-        p = w.path if os.path.isabs(w.path) else os.path.join(cwd, w.path)
-        w.path = os.path.realpath(p)
-    return Event(host, name, session, cwd, tool, writes)
+        w.path, w.source = (os.path.realpath(p if os.path.isabs(p) else os.path.join(cwd, p))
+                            for p in (w.path, w.source))
+        w.previous = previous.get(w.source)
+        previous[w.source] = previous[w.path] = w
+    return Event(host, name, session, cwd, tool, [w for w in writes if not w.deleted])
 
 
 def repo_root(path: str) -> str:
