@@ -106,6 +106,7 @@ class GateTest(unittest.TestCase):
     def seal(self, findings, session="s1", check=True):
         f = self.tmp / "findings.json"
         f.write_text(json.dumps({"findings": findings}))
+        self.scan("begin", session=session)
         return self.scan("seal", "--findings", str(f), session=session, check=check)
 
     def test_change_set_respects_baseline_and_coverage(self):
@@ -381,6 +382,70 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("decision", self.hook("gate"))
         self.put("src/a.demo", "let Foo = 1\n")
         self.assertEqual(self.hook("gate")["decision"], "block")
+
+    def test_legacy_tells_apart_lines_that_differ_in_one_invalid_byte(self):
+        self.legacy()
+        (self.repo / "src/a.demo").write_bytes(b'Foo("caf\xe9")\n')
+        self.commit_then_start()
+        (self.repo / "src/a.demo").write_bytes(b'Foo("caf\xe8")\n')
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/a.demo", 1, "violation")])
+        out = json.loads(self.seal([dict(self.judged, line=1, old=True)]).stdout)
+        self.assertEqual(out["counts"]["standing"], 0)
+        raw = subprocess.run([sys.executable, str(SCAN), "--session", "s1", "before", "src/a.demo"], cwd=self.repo,
+                             capture_output=True, env=self.env, timeout=60)
+        self.assertEqual(raw.stdout, b'Foo("caf\xe9")\n')
+
+    def test_seal_rejects_standing_for_a_path_git_does_not_print(self):
+        self.commit_then_start(a="one\n")
+        self.put("src/a.demo", "one\ntwo\n")
+        for path in ("./src/a.demo", "src/../src/a.demo", "src/A.demo", str(self.repo / "src/a.demo"), "src/none.demo"):
+            out = self.seal([dict(self.judged, bucket="standing", file=path, line=1)], check=False)
+            self.assertEqual(out.returncode, 1, path)
+        self.assertEqual(self.seal([dict(self.judged, bucket="standing", file="src/old.demo", line=1)]).returncode, 0)
+
+    def test_seal_rejects_a_line_outside_an_empty_or_unchanged_file(self):
+        self.legacy()
+        self.commit_then_start(a="one\n")
+        self.put("src/a.demo", "")
+        for found in (dict(self.judged, line=1, old=True),
+                      dict(self.judged, bucket="standing", file="src/old.demo", line=999)):
+            self.assertEqual(self.seal([found], check=False).returncode, 1, found)
+
+    def test_baseline_does_not_store_what_a_link_points_to(self):
+        outside = self.tmp / "outside.demo"
+        outside.write_text("private\n")
+        (self.repo / "src/link.demo").symlink_to(outside)
+        self.hook("baseline", event="SessionStart")
+        self.assertEqual(self.scan("before", "src/link.demo").stdout, "")
+
+    def test_legacy_follows_a_renamed_file_that_was_never_committed(self):
+        self.legacy()
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.hook("baseline", event="SessionStart")
+        (self.repo / "src/a.demo").rename(self.repo / "src/b.demo")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "standing")])
+        self.seal([])
+        self.assertNotIn("decision", self.hook("gate"))
+        self.put("src/a.demo", "let Foo = 1\n")
+        self.assertEqual(self.buckets(), [("demo-naming-001", "src/b.demo", 1, "violation")])
+        self.assertEqual(self.hook("gate")["decision"], "block")
+
+    def test_seal_needs_the_scan_that_began(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("src/a.demo", "one\n")
+        f = self.tmp / "none.json"
+        f.write_text('{"findings": []}')
+        out = self.scan("seal", "--findings", str(f), check=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("begin", out.stderr)
+        self.scan("begin")
+        self.put("src/a.demo", "one\ntwo\n")
+        out = self.scan("seal", "--findings", str(f), check=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("changed since", out.stderr)
+        self.scan("begin")
+        self.scan("begin", session="other")
+        self.assertEqual(self.scan("seal", "--findings", str(f)).returncode, 0)
 
     def test_a_standing_seal_does_not_outlive_the_fix(self):
         self.legacy()

@@ -19,7 +19,7 @@ You judge code against the installed convention rules and write down what you fi
 6. `SCAN seal --findings <file>`: validates your findings, merges the sweep, derives the verdict and seals the hash. You do not choose the verdict.
 7. Report the printed verdict and counts. Stop.
 
-If a file changes after step 1, the hash changes and the seal will not match. That is correct: the gate will ask for a new scan.
+If a file or a setting changes after step 1, `seal` refuses the findings. That is correct: start again from step 1.
 
 ## Buckets
 

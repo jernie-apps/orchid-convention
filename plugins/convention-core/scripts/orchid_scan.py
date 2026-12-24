@@ -13,7 +13,8 @@ Usage (run from anywhere inside the repository):
   orchid_scan.py [--session ID] sweep [--all]
                                           every regex rule over the change set, plus
                                           full-repo rules over every tracked file
-  orchid_scan.py [--session ID] begin     mark a scan of the current hash as in progress
+  orchid_scan.py [--session ID] begin     mark a scan of the current hash as in progress;
+                                          seal accepts only findings for that hash
   orchid_scan.py [--session ID] seal --findings FILE
                                           merge the scanner's findings with the sweep,
                                           derive the verdict, and seal the current hash
@@ -118,7 +119,9 @@ class Repo:
         dirty = {}
         for rel in dirty_paths(self.root, base):
             if os.path.isfile(os.path.join(self.root, rel)):
-                dirty[rel] = blob(self.root, rel, keep=bool(self.covered(rel)))
+                # A link can point outside the repository; what is there is not ours to store.
+                link = os.path.islink(os.path.join(self.root, rel))
+                dirty[rel] = blob(self.root, rel, keep=bool(self.covered(rel)) and not link)
             else:
                 dirty[rel] = ""
         data = {"head": base, "dirty": dirty, "time": int(time.time())}
@@ -163,8 +166,7 @@ class Repo:
             if overrides or legacy:
                 h.update(json.dumps([stack, sorted(overrides), bool(legacy)]).encode())
             if legacy:
-                gone = [rel for rel in dirty_paths(self.root, self.base())
-                        if not os.path.isfile(os.path.join(self.root, rel))]
+                gone = [rel for rel in self.touched() if not os.path.isfile(os.path.join(self.root, rel))]
                 h.update(json.dumps([self.base(), self.dirty(), gone], sort_keys=True).encode())
         return h.hexdigest()[:16]
 
@@ -188,6 +190,11 @@ class Repo:
         """Files that already differed from the base at session start: path to object id, '' when deleted."""
         return {} if self.baseline is None else self.baseline.get("dirty", {})
 
+    def touched(self) -> list:
+        """Files that differ from the base, and files that were there at session start only and are gone."""
+        gone = {rel for rel, b in self.dirty().items() if b and not os.path.isfile(os.path.join(self.root, rel))}
+        return sorted(gone.union(dirty_paths(self.root, self.base())))
+
     def legacy(self, rel: str, rule: dict) -> bool:
         """Whether old violations of this rule in this file are standing, not blocking."""
         return rule["overridable"] and any(oc.repo_legacy(self.root, p.stack) for p in self.covered(rel)
@@ -205,7 +212,7 @@ class Repo:
     def lines(self, rel: str) -> list:
         """The file's lines now."""
         text = _text(Path(self.root, rel).read_bytes())
-        return (text[:-1] if text.endswith("\n") else text).split("\n")
+        return (text[:-1] if text.endswith("\n") else text).split("\n") if text else []
 
     def added_lines(self, rel: str):
         """Line numbers this change set added to a file, or None when all of it is new.
@@ -227,14 +234,15 @@ class Repo:
     def old_hits(self, rules) -> Counter:
         """How often each line of code broke each rule at the baseline, in the files changed since."""
         out = Counter()
-        for rel in dirty_paths(self.root, self.base()):
+        for rel in self.touched():
             if os.path.isfile(os.path.join(self.root, rel)) and self.dirty().get(rel) == blob(self.root, rel):
                 continue  # still has its old violations, so they can't have moved elsewhere
             here = [r for r in self.applicable(rel) if r["id"] in rules]
             text = self.base_text(rel) if here else ""
             lines = text.split("\n")
+            shown = text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
             for rule in here if text else []:
-                out.update((rule["id"], lines[n - 1].strip()) for n in vr.regex_hits(rule["detect"], text))
+                out.update((rule["id"], lines[n - 1].strip()) for n in vr.regex_hits(rule["detect"], shown))
         return out
 
     def mark_legacy(self, findings):
@@ -308,6 +316,21 @@ class Repo:
         self.mark_legacy(findings)
         return findings
 
+    def begin(self, digest: str):
+        def fn(data):
+            data[self.session] = {"hash": digest, "t": int(time.time())}
+            oc._prune(data)
+        return fn
+
+    def check_begun(self, digest: str) -> None:
+        """Refuse findings that were made for other code or other settings than the ones being sealed."""
+        begun = self.state.update("begun.json", lambda d: d.get(self.session))
+        if not begun:
+            raise ScanError("run begin first, then judge the files, then seal")
+        if begun.get("hash") != digest:
+            raise ScanError(f"the files or the settings changed since begin ({begun.get('hash')}, now {digest}); "
+                            "scan again from begin")
+
     def seal_path(self, digest: str) -> Path:
         return self.state.dir / "seals" / f"{digest}.json"
 
@@ -321,7 +344,8 @@ class Repo:
 
 
 def _text(data: bytes) -> str:
-    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    """The file's text, with bytes that are not UTF-8 kept apart, so that different lines never compare equal."""
+    return data.decode("utf-8", errors="surrogateescape").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _safe(s: str) -> str:
@@ -332,6 +356,7 @@ def validate_findings(repo, data, entries) -> list:
     if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
         raise ScanError('findings file must be {"findings": [...]}')
     changed = {rel for rel, _ in entries}
+    known = changed | {x for x in git(repo.root, "ls-files", "-z").split("\0") if x} | set(repo.touched())
     out = []
     for i, f in enumerate(data["findings"]):
         where = f"findings[{i}]"
@@ -349,7 +374,9 @@ def validate_findings(repo, data, entries) -> list:
         if f["bucket"] == "standing" and f["file"] in changed:
             raise ScanError(f"{where}: {f['file']} is in this change set; report a violation, with \"old\": true "
                             "when it was already broken before this change")
-        if f["file"] in changed and "line" in f:
+        if f["bucket"] == "standing" and f["file"] not in known:
+            raise ScanError(f"{where}: {f['file']} is not a file in this repository; use the plain path from its root")
+        if f["file"] in known and "line" in f and os.path.isfile(os.path.join(repo.root, f["file"])):
             last = len(repo.lines(f["file"]))
             if type(f["line"]) is not int or not 1 <= f["line"] <= last:
                 raise ScanError(f"{where}: line must be a number from 1 to {last}, the length of {f['file']}")
@@ -419,17 +446,19 @@ def main(argv) -> int:
         elif cmd == "before":
             if not args:
                 raise ScanError("before needs a FILE")
-            sys.stdout.write(repo.base_text(args[0]))
+            sys.stdout.buffer.write(repo.base_text(args[0]).encode("utf-8", "surrogateescape"))
         elif cmd == "sweep":
             print(json.dumps({"hash": digest, "findings": repo.sweep(entries, "--all" in args)}, indent=2))
         elif cmd == "begin":
             repo.state.update("scanning.json", lambda d: d.update(hash=digest, time=int(time.time())))
+            repo.state.update("begun.json", repo.begin(digest))
             print(digest)
         elif cmd == "seal":
             if args[:1] != ["--findings"] or len(args) < 2:
                 raise ScanError("seal needs --findings FILE")
             if not repo.state.available:
                 raise ScanError("no state directory; cannot seal")
+            repo.check_begun(digest)
             scanner = validate_findings(repo, json.loads(Path(args[1]).read_text(encoding="utf-8")), entries)
             mark_scanner_legacy(repo, scanner)
             findings = scanner + repo.sweep(entries)
@@ -439,6 +468,7 @@ def main(argv) -> int:
             repo.seal_path(digest).parent.mkdir(exist_ok=True)
             repo.seal_path(digest).write_text(json.dumps(seal, indent=2))
             repo.state.update("scanning.json", lambda d: d.clear())
+            repo.state.update("begun.json", lambda d: d.pop(repo.session, None))
             print(json.dumps({"hash": digest, "verdict": verdict,
                               "counts": {b: sum(1 for f in findings if f["bucket"] == b) for b in BUCKETS}}))
         elif cmd == "status":
