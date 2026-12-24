@@ -111,6 +111,9 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(self.setup_cmd("override", "swift-naming-001", "  ").returncode, 1)
         self.assertEqual(self.setup_cmd("override", "swift-naming-999", "x").returncode, 1)
 
+    def test_health_command_reports_repo_lint(self):
+        self.assertIn("repo_lint", (CORE / "commands" / "convention-health.md").read_text())
+
     def test_health_reports_overrides_strikes_and_refusals(self):
         self.ok("override", "swift-naming-001", "Generated SDK names")
         conv = self.repo / ".orchid/conventions/swift.md"
@@ -127,8 +130,11 @@ class SetupTest(unittest.TestCase):
         self.assertIn("swift-naming-001", swift["overrides"])
         self.assertEqual(swift["refused_overrides"], ["swift-security-001"])
         self.assertIsNone(swift["legacy"])
-        conv.write_text(conv.read_text() + "\n## legacy\nreport: standing\nreason: moving to stores\n")
-        self.assertEqual(self.ok("health")["stacks"]["swift"]["legacy"], "moving to stores")
+        self.assertIsNone(swift["repo_lint"])
+        conv.write_text(conv.read_text() + "\n## legacy\nreport: standing\nreason: moving to stores\n"
+                        "\n## lint\nrun: repo\nreason: scripts/lint.sh\n")
+        swift = self.ok("health")["stacks"]["swift"]
+        self.assertEqual((swift["legacy"], swift["repo_lint"]), ("moving to stores", "scripts/lint.sh"))
         self.assertEqual(swift["guard_strikes"], {"swift-structure-001": 1})
 
     def test_outside_git_exits_2(self):

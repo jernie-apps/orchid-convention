@@ -271,14 +271,28 @@ def _repo_blocks(root: str, stack: str):
     except (OSError, UnicodeDecodeError):
         return
     current, fields = None, {}
-    for line in text.split("\n"):
-        m = re.match(r"^#+\s+`?([^\s`]+)`?\s*$", line)
+    indent = fence = ""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if fence:
+            if re.fullmatch(indent + fence[0] + "{%d,}" % len(fence) + r"\s*", line):
+                fence = ""
+            continue
+        m = re.match(r"^ {0,3}((?:(?:[-*+]|\d{1,9}[.)])\s+)*)(`{3,}|~{3,})", line)
         if m:
+            # In a list item the example is indented as far as the item's text, so its end is too.
+            indent, fence = r"\s*" if m.group(1) else " {0,3}", m.group(2)
+            continue
+        m = re.match(r"^ {0,3}#+(?:\s+(.*))?$", line)
+        setext = (i + 1 < len(lines) and re.fullmatch(r" {0,3}(?:-+|=+)[ \t]*", lines[i + 1])
+                  and re.match(r" {0,3}\S", line))
+        if m or setext:
             if current:
                 yield current, fields
-            current, fields = m.group(1), {}
+            # An indented heading ends the block before it, but is no setting: it can be an example in a list item.
+            current, fields = "" if line[0] == " " else ((m.group(1) or "") if m else line).strip().strip("`"), {}
             continue
-        m = re.match(r"^\s*(override|report|reason):\s*(.*?)\s*$", line)
+        m = re.match(r"^\s*(override|report|run|reason):\s*(.*?)\s*$", line)
         if m and current:
             fields[m.group(1)] = m.group(2)
     if current:
@@ -301,6 +315,15 @@ def repo_legacy(root: str, stack: str) -> str:
     """
     return next((f["reason"] for heading, f in _repo_blocks(root, stack)
                  if heading == "legacy" and f.get("report") == "standing" and f.get("reason")), "")
+
+
+def repo_lint(root: str, stack: str) -> str:
+    """The reason the repo gave for linting written files with its own hook, or ''.
+
+    Set by a '## lint' block with both 'run: repo' and a non-empty 'reason:'.
+    """
+    return next((f["reason"] for heading, f in _repo_blocks(root, stack)
+                 if heading == "lint" and f.get("run") == "repo" and f.get("reason")), "")
 
 
 # ------------------------------------------------------------------ state

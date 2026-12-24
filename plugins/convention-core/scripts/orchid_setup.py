@@ -247,6 +247,7 @@ def health(root: str) -> dict:
             "overrides": {rid: why for rid, why in overrides.items() if by_id.get(rid, {}).get("overridable")},
             "refused_overrides": sorted(rid for rid in overrides if by_id.get(rid, {}).get("overridable") is False),
             "legacy": oc.repo_legacy(root, pack.stack) or None,
+            "repo_lint": oc.repo_lint(root, pack.stack) or None,
             "unknown_overrides": sorted(rid for rid in overrides if rid not in by_id),
             "guard_strikes": {rid: n for rid, n in sorted(strikes.items()) if rid in by_id},
         }

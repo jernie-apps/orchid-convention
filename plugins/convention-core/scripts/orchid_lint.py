@@ -13,6 +13,10 @@ linter is missing (or a stack declares none), the agent and the human are told
 that lint did not run, and a note is left for the gate to surface at the end of
 the turn. When state cannot be stored, the notice repeats on every write rather
 than going quiet.
+
+A repo whose own hook lints written files says so in a '## lint' block of its
+repo tier. The pack's linter then stays out of the way, and the notice names the
+repo's reason once per session.
 """
 from __future__ import annotations
 
@@ -79,8 +83,15 @@ def run(event):
                     notes.append(f"{pack.stack}: the pack declares no linter, so the lint layer does not run "
                                  f"for {pack.stack} files. Treat lint as not tested, not as passed.")
                 continue
-            tool = lint["tool"]
             note_name = f"{pack.stack}.lint-missing"
+            own = git_root and oc.repo_lint(git_root, pack.stack)
+            if own:
+                state.note(note_name, None)
+                if state.once(event.session, f"repo-lint:{pack.stack}"):
+                    notes.append(f"{pack.stack}: this repository lints its own files, so the lint layer does not "
+                                 f"run for them. Its reason: {own}")
+                continue
+            tool = lint["tool"]
             if shutil.which(tool) is None:
                 why = (lint.get("missing") or f"{tool} is not on PATH").rstrip()
                 if why[-1] not in ".!?":
