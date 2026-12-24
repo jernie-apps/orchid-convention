@@ -467,6 +467,8 @@ def verdict_of(findings) -> str:
 def end_scan(repo, session: str, digest) -> None:
     """End only the scan this seal was for, even if the findings were refused.
 
+    Only a mark still in progress ends. One that ran out stays until the gate
+    has counted a block on it, so a refused seal can't open a new window.
     Looks the repository up again only when that is what failed. Otherwise a
     session that started in the meantime could be taken for this one.
     """
@@ -474,13 +476,11 @@ def end_scan(repo, session: str, digest) -> None:
         if repo is None or not repo.state.available:
             repo = Repo(os.getcwd(), session)
         def remove(marks):
-            if digest:
-                marks.pop(f"{repo.session}:{digest}", None)
-            else:
-                # Git failed before we got a hash. Don't guess between concurrent scans.
-                ours = [k for k, m in marks.items() if isinstance(m, dict) and m.get("session") == repo.session]
-                if len(ours) == 1:
-                    del marks[ours[0]]
+            # Without a hash, git failed first. Don't guess between concurrent scans.
+            ours = [k for k, m in marks.items() if isinstance(m, dict) and m.get("session") == repo.session
+                    and (k == f"{repo.session}:{digest}" if digest else True) and in_progress(m, m.get("hash"))]
+            if len(ours) == 1:
+                del marks[ours[0]]
         repo.state.update("scanning.json", remove)
     except (ScanError, OSError, ValueError, subprocess.SubprocessError):
         pass  # The mark runs out by itself, after IN_PROGRESS_SECONDS.

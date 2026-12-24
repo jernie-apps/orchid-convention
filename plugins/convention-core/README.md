@@ -94,7 +94,7 @@ At session start, `hook.sh baseline` records `HEAD` and the files already dirty.
 | unsealed, scan in progress for this hash, for at most 20 minutes | passes, says once that it isn't sealed yet |
 | unsealed | blocks with the exact scan commands. The agent runs `begin` itself, so the gate also waits for a scanner in the background |
 
-Each session and hash has its own 20-minute scan window. Repeating `begin` cannot extend it. After expiry, only a new gate block allows another window.
+Each session and hash has its own 20-minute scan window. Repeating `begin` cannot extend it, and neither can a refused `seal`: it ends only a scan still in its window. After expiry, only a new gate block allows another window.
 
 A block repeats at most twice per change-set hash, counted apart for a missing scan and for violations. On the third stop the turn ends, the human is told once that the change leaves unscanned (or with violations), and the exit is appended to `exits.jsonl` in state. Degraded-capability notes, such as a missing linter, are surfaced once per session at stop. A missing baseline is reported, not silently treated as "no changes".
 
