@@ -497,6 +497,82 @@ exec "{real}" "$@"
             for folder in (state, shared):
                 folder.chmod(0o755)
 
+    def test_sessions_folder_that_is_a_link_is_not_used(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o755)
+        folder = self.session_file().parent
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        folder.symlink_to(elsewhere)
+        self.hook("baseline", event="SessionStart")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual(elsewhere.stat().st_mode & 0o777, 0o755)
+
+    def test_state_folder_that_others_could_read_is_closed(self):
+        self.env["ORCHID_STATE_DIR"] = str(self.tmp / "given")
+        folder = self.tmp / "given" / hashlib.sha256(str(self.repo).encode()).hexdigest()
+        folder.mkdir(parents=True)
+        folder.chmod(0o755)
+        self.hook("baseline", event="SessionStart")
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertTrue((folder / "baselines" / "s1.json").is_file())
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes to read-only folders")
+    def test_gate_reads_the_worktrees_from_a_folder_it_can_not_write(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        self.assertEqual(self.guard(other / "a.demo"), {})
+        (other / "a.demo").write_text("new\n")
+        folder = self.session_file().parent.parent
+        folder.chmod(0o555)
+        try:
+            self.assertIn(str(other), self.hook("gate").get("reason", ""))
+        finally:
+            folder.chmod(0o755)
+
+    def test_a_baseline_that_is_gone_is_said(self):
+        self.hook("baseline", event="SessionStart")
+        other = self.linked()
+        self.assertEqual(self.guard(other / "a.demo"), {})
+        self.baseline_file(other).unlink()
+        self.assertIn("may be unscanned", self.guard(other / "b.demo")["systemMessage"])
+        self.assertEqual(self.guard(other / "c.demo"), {})
+
+    def test_a_seal_that_is_not_whole_does_not_let_the_stop_through(self):
+        self.hook("baseline", event="SessionStart")
+        self.put("local.demo", "new\n")
+        self.seal([])
+        self.assertEqual(self.hook("gate"), {})
+        path = next((self.state_dir(self.repo) / "seals").glob("*.json"))
+        whole = json.loads(path.read_text())
+        broken = [{}, [], dict(whole, hash="0" * 64), dict(whole, findings=None), dict(whole, findings=[{}]),
+                  dict(whole, verdict="violations"), {"verdict": whole["verdict"]}]
+        for seal in broken:
+            with self.subTest(seal=seal):
+                path.write_text(json.dumps(seal))
+                self.assertIsNone(json.loads(self.scan("status").stdout)["seal"])
+        self.assertEqual(self.hook("gate").get("decision"), "block")
+        path.write_text(json.dumps(whole))
+        self.assertEqual(self.hook("gate"), {})
+
+    def test_two_session_ids_never_share_a_baseline(self):
+        self.hook("baseline", event="SessionStart", session="test_a")
+        self.put("local.demo", "new\n")
+        self.hook("baseline", event="SessionStart", session="test/a")
+        self.assertEqual(self.scan("list", session="test_a").stdout, "local.demo\n")
+        self.assertEqual(self.scan("list", session="test/a").stdout, "")
+
+    def test_clean_up_leaves_files_of_others_alone(self):
+        self.env["ORCHID_STATE_DIR"] = str(self.tmp / "given")
+        folder = self.tmp / "given" / "sessions"
+        folder.mkdir(parents=True)
+        old = time.time() - 31 * 24 * 3600
+        for name in ("notes.md", "s0.json"):
+            (folder / name).write_text("x")
+            os.utime(folder / name, (old, old))
+        self.hook("baseline", event="SessionStart")
+        self.assertTrue((folder / "notes.md").is_file())
+        self.assertFalse((folder / "s0.json").exists())
+
     @unittest.skipIf(os.geteuid() == 0, "root writes to read-only folders")
     def test_guard_says_once_what_it_could_not_record(self):
         self.hook("baseline", event="SessionStart")

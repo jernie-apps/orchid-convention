@@ -225,7 +225,7 @@ def remove_old(folder: Path):
     cutoff = time.time() - KEEP_SECONDS
     used = {}
     try:
-        files = list(folder.iterdir())
+        files = [p for p in folder.iterdir() if p.suffix in (".json", ".lock", ".tmp")]
     except OSError:
         return
     for p in files:
@@ -252,19 +252,18 @@ class Session:
 
     def __init__(self, session: str):
         self.path = None
+        self.writable = False  # What an earlier hook wrote can still be read when it isn't.
         if not oc.has_id(session):
             return
         shared = oc.State("", shared=True)
-        if not shared.available:
-            return
-        folder = shared.dir / "sessions"
-        try:
-            folder.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(folder, 0o700)
-        except OSError:
-            return
-        if os.access(folder, os.W_OK | os.X_OK):
-            self.path = folder / (hashlib.sha256(session.encode("utf-8", "surrogateescape")).hexdigest() + ".json")
+        folder = (shared.dir or shared.blocked) / "sessions"
+        self.path = folder / (hashlib.sha256(session.encode("utf-8", "surrogateescape")).hexdigest() + ".json")
+        if shared.available:
+            try:
+                oc.private_folder(folder)
+                self.writable = os.access(folder, os.W_OK | os.X_OK)
+            except OSError:
+                pass
 
     def read(self):
         """(data, readable). A file that is missing is empty; one that can't be read is lost."""
@@ -288,7 +287,7 @@ class Session:
 
     def update(self, fn) -> bool:
         """Change the file under this session's own lock. False when it can't be saved."""
-        if self.path is None:
+        if not self.writable:
             return False
         try:
             with oc.Locked(self.path.with_suffix(".lock")):
@@ -318,7 +317,7 @@ class Session:
         return (not seen[0]) if self.update(fn) else None
 
     def touch(self):
-        if self.path is not None and self.path.exists():
+        if self.writable and self.path.exists():
             touch(self.path)
 
 
@@ -351,9 +350,9 @@ def remember(session, states) -> list:
             if read_baseline(state, session) is None:
                 with oc.Locked(state.dir / "baseline.lock"):
                     if read_baseline(state, session) is None:
-                        if baseline_path(state, session).exists():
+                        if root in known or baseline_path(state, session).exists():
                             problems.append((f"baseline-retaken:{root}",
-                                             f"the baseline in {root} was unreadable and was taken again; "
+                                             f"the baseline in {root} was gone or unreadable and was taken again; "
                                              "changes made there before now may be unscanned"))
                         Repo(root, session).record_baseline()
             touch(baseline_path(state, session))
@@ -598,12 +597,17 @@ class Repo:
         return self.state.dir / "seals" / f"{digest}.json"
 
     def read_seal(self, digest: str):
+        """The seal of this change set, or None when it is missing or not a whole one."""
         if not self.state.available:
             return None
         try:
-            return json.loads(self.seal_path(digest).read_text())
+            seal = json.loads(self.seal_path(digest).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
+        ok = (isinstance(seal, dict) and seal.get("hash") == digest and isinstance(seal.get("findings"), list)
+              and all(isinstance(f, dict) and f.get("bucket") in BUCKETS for f in seal["findings"])
+              and seal.get("verdict") == verdict_of(seal["findings"]))
+        return seal if ok else None
 
 
 def _text(data: bytes) -> str:
@@ -612,7 +616,9 @@ def _text(data: bytes) -> str:
 
 
 def _safe(s: str) -> str:
-    return "".join(c if c.isalnum() or c in "-_." else "_" for c in s)[:120] or "no-session"
+    """The session id as a file name. Two ids never share one."""
+    plain = "".join(c if c.isalnum() or c in "-_." else "_" for c in s)[:120] or "no-session"
+    return plain if plain == s else f"{plain[:80]}-{hashlib.sha256(s.encode('utf-8', 'surrogateescape')).hexdigest()[:16]}"
 
 
 def validate_findings(repo, digest, data, entries) -> list:
@@ -760,7 +766,7 @@ def main(argv) -> int:
                     "files": [rel for rel, _ in entries], "findings": findings}
             try:
                 repo.seal_path(digest).parent.mkdir(exist_ok=True)
-                repo.seal_path(digest).write_text(json.dumps(seal, indent=2))
+                oc.write_private(repo.seal_path(digest), json.dumps(seal, indent=2))
             except OSError as e:
                 raise StateError(repo.state, f"seal could not save the seal ({e.strerror})")
             end_scan(repo, session, digest)

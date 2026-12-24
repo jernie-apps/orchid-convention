@@ -11,12 +11,14 @@ pack.json; its stack id decides which files it governs.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import functools
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -509,7 +511,11 @@ class State:
         self.blocked = None  # The folder, when it is known but can't be written: a sandbox, or mode 0555.
         if self.dir is not None:
             try:
-                self.dir.mkdir(parents=True, exist_ok=True)
+                if env and root:
+                    self.dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    private_folder(self.dir)
+                else:
+                    self.dir.mkdir(mode=0o700 if env or shared else 0o777, parents=True, exist_ok=True)
             except OSError:
                 self.blocked, self.dir = self.dir, None
         if self.dir is not None and not os.access(self.dir, os.W_OK | os.X_OK):
@@ -539,9 +545,7 @@ class State:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 data = self.read(name)
                 result = fn(data)
-                tmp = path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
-                os.replace(tmp, path)
+                write_private(path, json.dumps(data, sort_keys=True))
                 return result
         except OSError:
             return None
@@ -574,6 +578,19 @@ class State:
                 (d / name).write_text(text, encoding="utf-8")
         except OSError:
             pass
+
+
+def private_folder(path: Path):
+    """Make a folder that only its owner can use, in one that others may reach, such as /tmp.
+
+    Raises OSError for a link and for somebody else's folder.
+    """
+    path.mkdir(mode=0o700, exist_ok=True)
+    found = os.lstat(path)
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid():
+        raise PermissionError(errno.EPERM, "not a folder of this user", str(path))
+    if found.st_mode & 0o077:
+        os.chmod(path, 0o700)
 
 
 def write_private(path: Path, text: str):
