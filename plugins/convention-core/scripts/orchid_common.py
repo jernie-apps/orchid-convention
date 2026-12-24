@@ -82,27 +82,34 @@ def _edited(text: str, edits):
 
 
 def _patched(text: str, hunks):
-    """The text after a patch, with each hunk where Codex puts it."""
-    newline = "\r\n" if "\r\n" in text else "\n"
-    lines = text.replace("\r\n", "\n").split("\n")
-    if lines[-1] == "":
-        lines.pop()
-    at, changes = 0, []
-    for section, old, new, last in hunks:
+    """The text after a patch, with each hunk where Codex puts it. A line the
+    patch keeps keeps its own line end, and every other line gets the end of the
+    file's first line, as Codex does."""
+    first = re.search(r"\r\n|\r|\n", text)
+    newline = first.group(0) if first else "\n"
+    rows = text.split("\n")
+    last = rows.pop()
+    rows = [row[:-1] + "\r\n" if row.endswith("\r") else row + "\n" for row in rows]
+    lines = [row[:-2] if row.endswith("\r\n") else row[:-1] for row in rows]
+    if last:
+        rows.append(last + newline)
+        lines.append(last)
+    views, at, changes = {}, 0, []
+    for section, old, new, end in hunks:
         if section:
-            at = _seek(lines, [section], at)
+            at = _seek(lines, views, [section], at)
             if at is None:
                 return None
             at += 1
         if not old:
             changes.append((len(lines), 0, new))
             continue
-        found = _seek(lines, old, at, last)
+        found = _seek(lines, views, old, at, end)
         if found is None and old[-1] == "":
             # An empty line at the end of a hunk can stand for the end of the file.
             old, new = old[:-1], ["" if line == len(old) - 1 else line for line in new]
             new = new[:-1] if new and new[-1] == "" else new
-            found = _seek(lines, old, at, last)
+            found = _seek(lines, views, old, at, end)
         if found is None:
             return None
         at, added = found, []
@@ -114,30 +121,43 @@ def _patched(text: str, hunks):
                 added.append(line)
         changes.append((at, found + len(old) - at, added))
         at = found + len(old)
-    for found, count, new in reversed(sorted(changes, key=lambda change: change[0])):
-        lines[found:found + count] = new
-    return newline.join(lines + [""])
+    out, kept = [], 0
+    for found, count, new in sorted(changes, key=lambda change: change[0]):
+        out.extend(rows[kept:found])
+        out.extend(line + newline for line in new)
+        kept = max(kept, found + count)
+    return "".join(out + rows[kept:])
 
 
 _PLAIN = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"),
                         **dict.fromkeys("\u2018\u2019\u201a\u201b", "'"),
                         **dict.fromkeys("\u201c\u201d\u201e\u201f", '"'),
                         **dict.fromkeys("\u00a0\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000", " ")})
+_LOOSER = (str, str.rstrip, str.strip, lambda line: line.strip().translate(_PLAIN))
 
 
-def _seek(lines, wanted, at, last=False):
+def _seek(lines, views, wanted, at, last=False):
     """Where the wanted lines start, from line at on. Codex takes an exact match
     first, then one with other spaces at the end, then at both ends, then with
-    other quotes and dashes."""
+    other quotes and dashes. views keeps each loosened copy of lines, because a
+    patch can hold thousands of hunks."""
     if not wanted:
         return at
     if last:
         at = max(at, len(lines) - len(wanted))
-    for same in (str, str.rstrip, str.strip, lambda line: line.strip().translate(_PLAIN)):
-        have, want = [same(line) for line in lines[at:]], [same(line) for line in wanted]
-        for i in range(len(have) - len(want) + 1):
+    for same in _LOOSER:
+        if same not in views:
+            views[same] = [same(line) for line in lines]
+        have, want = views[same], [same(line) for line in wanted]
+        i, stop = at, len(have) - len(want) + 1
+        while i < stop:
+            try:
+                i = have.index(want[0], i, stop)
+            except ValueError:
+                break
             if have[i:i + len(want)] == want:
-                return at + i
+                return i
+            i += 1
     return None
 
 
@@ -219,7 +239,7 @@ def normalize(payload: dict) -> Event:
                   or payload.get("thread_id") or "no-session")
     name = str(payload.get("hook_event_name") or "")
     writes = []
-    patches = [m.group(0) for s in _strings(ti) for m in PATCH_RE.finditer(s)]
+    patches = [m.group(0) for s in _strings(ti) for m in PATCH_RE.finditer(s.replace("\r\n", "\n"))]
     if patches:
         host = "codex"
         for p in patches:
